@@ -35,7 +35,7 @@ port a checkout has.
 | Approach | Every task has a weight (≈ CPU cores it keeps busy), the machine has a capacity, and the line is first come, first served. Tasks can also use named resources (database stacks, memory), limited per machine or per checkout; a job waiting for one doesn't hold up jobs that don't need it. |
 | Interface | A command wrapper: `loadmaster run <task> [-- args]`. No daemon or server; processes coordinate through a SQLite file. |
 | Crash safety | Places and slots of killed processes are reclaimed automatically (PID plus start time, so reused PIDs don't fool it). A task keeps its slot while it runs, even if `loadmaster` itself is killed. |
-| Agent support | Made for AI agents as its users: every line says what happened and, where there is something to do, the exact command (`loadmaster: next:`). `loadmaster guide` tells an agent how to run checks here, from the binary itself; `loadmaster doctor` checks that its tool's sandbox and timeouts let loadmaster work, and says what to change; `loadmaster tune` replays the machine's history with other weights before an agent changes them. Exit code 75 with a kept place in line when a wait exceeds `--max-wait`, so a tool timeout never sends an agent to the back of the line. `loadmaster held` lets scripts refuse to run outside the queue, whatever the agent. `loadmaster cancel` stops an agent's own checks without touching other agents' runs of the same commands. `loadmaster status` says what each job waits for and behind whom, and what became of this checkout's latest checks. Works with any agent that runs shell commands, inside sandboxes too; ready-made settings for Claude Code and Codex: instructions, sandbox, timeouts, a hook that blocks direct runs. |
+| Agent support | Made for AI agents as its users: every line says what happened and, where there is something to do, the exact command (`loadmaster: next:`). `loadmaster guide` tells an agent how to run checks here, from the binary itself; `loadmaster doctor` checks that its tool's sandbox and timeouts let loadmaster work, and says what to change; `loadmaster tune` replays the machine's history with other weights before an agent changes them. Exit code 75 with a kept place in line when a wait exceeds `--max-wait`, so a tool timeout never sends an agent to the back of the line. `loadmaster held` lets scripts refuse to run outside the queue, whatever the agent. `loadmaster cancel` stops an agent's own checks without touching other agents' runs of the same commands. `loadmaster status` says what each of this checkout's jobs waits for and behind which jobs, and what became of its latest checks. Works with any agent that runs shell commands, inside sandboxes too; ready-made settings for Claude Code and Codex: instructions, sandbox, timeouts, a hook that blocks direct runs. |
 | Measuring | `loadmaster report` shows failures, timeouts, run and wait times and the cores each task really used; a measure-only mode records a baseline to compare with. See [Checking that it helps](#checking-that-it-helps). |
 | Platforms | macOS and Linux. On Windows, WSL2 should work (it runs the Linux binary) but is not tested yet; native Windows is not supported. |
 | Integration cost | One binary, one `.loadmaster.toml` per repository, a few lines of agent instructions. Removing it means deleting those, `~/.local/state/loadmaster` and `~/.config/loadmaster`. |
@@ -265,8 +265,9 @@ the rules for the version installed, and this repository's tasks. In short:
   | `#42 `test` could not start` | 126, 127 | A setup problem, e.g. dependencies not installed. |
   | `#42 `test` was killed by SIGTERM ...` | 128 + n | Interrupted, not failed; run it again if needed. |
 
-- `loadmaster status` shows what runs and waits and why, and what became of
-  this checkout's latest checks.
+- `loadmaster status` shows this checkout's jobs, what each waits for and
+  behind which jobs, and what became of its latest checks; `--all` lists
+  every job.
 - **To stop your own checks, use `loadmaster cancel`**: `loadmaster cancel 43`
   one job (its ID is on its first line and in `loadmaster status`),
   `loadmaster cancel --here` every job started from this checkout, other
@@ -657,7 +658,7 @@ happens to exit with 75 by its last line on stderr: `... gave up after waiting
 ```text
 loadmaster guide
 loadmaster run [--max-wait SECONDS] <TASK> [-- ARGS...]
-loadmaster status [--json]
+loadmaster status [--all] [--json]
 loadmaster cancel [--kill] (<ID>... | --here)
 loadmaster doctor [--json]
 loadmaster check [--scenario FILE]
@@ -707,13 +708,20 @@ written, briefly, in the same words each time.
 - `status`: the capacity and what is in use, resources, the load average,
   the CPU busy beyond what running jobs got, jobs in the queue of a version
   up to 0.11, then one line per job in line order: its state, task, cores or
-  weight, for how long (and how long it usually runs), where from,
-  `(same checkout)` for the checkout `status` is run from, and why: what it
-  waits for, how long a parked place is still kept, what holds the slot of a
-  job whose command exited. Then `ended lately, from this checkout`: the
-  checkout's checks of the last 30 minutes with their result and exit code,
-  for a run whose output was lost (a tool that timed out, say). `--json`
-  prints it for tools; see [Status as JSON](#status-as-json).
+  weight, for how long (and how long it usually runs), where from (`this
+  checkout` for the checkout `status` is run from), and why: what it waits
+  for and the jobs in its way (those that hold it, cores included, and the
+  job ahead it would not fit beside when that one starts), how long a
+  parked place is still kept, what holds the slot of a job whose command
+  exited. Run in a checkout, it lists that checkout's jobs and, for those
+  that wait, the jobs ahead of them that have not started and the jobs in
+  their way, these without why they wait themselves; the rest, neither
+  ahead of them nor in their way, is counted in a line. `--all`, or run
+  outside any checkout, it lists every job. Then `ended lately, from
+  this checkout`: the checkout's checks of the last 30 minutes with their
+  result and exit code, for a run whose output was lost (a tool that timed
+  out, say). `--json` prints it for tools, with every job; see [Status as
+  JSON](#status-as-json).
 - `cancel`: stop jobs, by ID or (`--here`) every job started from this
   checkout except the one `cancel` itself runs in, and wait until they have
   left the queue. It leaves a request in the queue, and the job's own
@@ -798,19 +806,28 @@ written, briefly, in the same words each time.
   own failures exit with 125.
 
 ```text
-$ loadmaster status
+~/src/app-wt3$ loadmaster status
 capacity 8 (set in /Users/you/.config/loadmaster/config.toml): 5 in use
 `e2e-db`: 1 of 2 in use
 load average 22.9 over the last minute, on 14 cores: more than the cores, often from work outside the queue or tasks that use more cores than their weight (see `loadmaster report`); on Linux, processes waiting for disks count too
 
-jobs, in line order:
+jobs of this checkout, in line order, with the jobs ahead of them or in their way:
 #41 running `test` with 4 cores, for 3.0s (usually 1m10s), from ~/src/app-wt1
-#42 running `e2e-smoke` with 1 core, using `e2e-db`, for 2.5s (usually 40s), from ~/src/app-wt2 (same checkout)
-#43 waiting `e2e` (weight 2), using `e2e-db`, for 2.0s, from ~/src/app-wt2 (same checkout): next in line; waits for `e2e-db` in its checkout (1 of 1 in use by #42 `e2e-smoke`)
-#44 waiting `lint` (weight 3), for 1.4s, from ~/src/app-wt3: 1 job ahead; waits for 3 cores (6 of 8 could be in use when #43 `e2e` starts, beside #41 `test`)
+#43 waiting `e2e` (weight 2), using `e2e-db`, for 2.0s, from ~/src/app-wt2
+#44 waiting `lint` (weight 3), for 1.4s, from this checkout: 1 job ahead; waits for 3 cores (6 of 8 could be in use when #43 `e2e` starts, beside #41 `test`)
+1 more job, of other checkouts, is neither ahead of these nor holding what they wait for (1 running): `loadmaster status --all` lists every job
 
 ended lately, from this checkout:
 #40 `lint` passed in 8.1s (exit 0), 2m ago
+```
+
+With `--all`, the jobs are:
+
+```text
+#41 running `test` with 4 cores, for 3.0s (usually 1m10s), from ~/src/app-wt1
+#42 running `e2e-smoke` with 1 core, using `e2e-db`, for 2.5s (usually 40s), from ~/src/app-wt2
+#43 waiting `e2e` (weight 2), using `e2e-db`, for 2.0s, from ~/src/app-wt2: next in line; waits for `e2e-db` in its checkout (1 of 1 in use by #42 `e2e-smoke`)
+#44 waiting `lint` (weight 3), for 1.4s, from this checkout: 1 job ahead; waits for 3 cores (6 of 8 could be in use when #43 `e2e` starts, beside #41 `test`)
 ```
 
 Job 43 waits because `app-wt2` already has its one `e2e-db`. Job 44 would fit
@@ -823,8 +840,8 @@ directly.
 
 ### Status as JSON
 
-`loadmaster status --json` prints the same as one JSON object, for tools. Its
-format is versioned (`format`); within a version, fields may be added, so
+`loadmaster status --json` prints the same as one JSON object, for tools,
+with every job wherever it is run from. Its format is versioned (`format`); within a version, fields may be added, so
 ignore the ones you do not know. Any other change is a new version, listed as
 a breaking change of a release: a field removed or renamed, or its meaning,
 type or unit changed, and a new value of `state`, `need`, `reason` or
@@ -894,7 +911,7 @@ release.
     it, with every other that may; a parked one when resumed), `cores` the
     cores it starts with then (else `null`), `ahead` is the number of jobs
     ahead of it that have not started (`null` with `starts_now`), `text` the
-    reason as the table words it, and `for` what it waits for (on cores, its
+    reason in words, and `for` what it waits for (on cores, its
     `min_weight`),
     each with:
     - `need` (`cores`, `resource` or `checkout_resource`), `resource` (its
@@ -1124,6 +1141,7 @@ Claude Code: deny the direct commands and allow loadmaster, in
     "allow": [
       "Bash(loadmaster run *)",
       "Bash(loadmaster status)",
+      "Bash(loadmaster status *)",
       "Bash(loadmaster cancel *)"
     ],
     "deny": ["Bash(npx vitest *)", "Bash(npx playwright *)", "Bash(npx biome *)"]

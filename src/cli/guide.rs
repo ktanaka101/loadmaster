@@ -148,8 +148,8 @@ LOADMASTER_WEIGHT, so it must size its workers by it. Change `.loadmaster.toml` 
 your task: every agent shares its weights and resources.
 
 Where to look:
-- `loadmaster status`: what runs and waits, and why; what became of this checkout's latest \
-checks (`--json` for tools).
+- `loadmaster status`: this checkout's jobs, what each waits for and behind which jobs, and \
+what became of its latest checks (`--json` is for programs, not for reading).
 - `loadmaster check`: whether `.loadmaster.toml` and the machine config are valid, and what \
 they mean here.
 - `loadmaster doctor`: whether your tool's settings let loadmaster work (its sandbox, its \

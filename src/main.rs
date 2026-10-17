@@ -130,7 +130,10 @@ struct DoctorArgs {
 
 #[derive(Args)]
 struct StatusArgs {
-    /// Print it as JSON, in the documented format, for tools
+    /// List every job, not only this checkout's and the jobs in their way
+    #[arg(long)]
+    all: bool,
+    /// Print it as JSON, in the documented format, for tools; it lists every job
     #[arg(long)]
     json: bool,
 }
