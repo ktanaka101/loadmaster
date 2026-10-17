@@ -39,7 +39,7 @@ port a checkout has.
 | Measuring | `loadmaster report` shows failures, timeouts, run and wait times and the cores each task really used; a measure-only mode records a baseline to compare with. See [Checking that it helps](#checking-that-it-helps). |
 | Platforms | macOS and Linux. On Windows, WSL2 should work (it runs the Linux binary) but is not tested yet; native Windows is not supported. |
 | Integration cost | One binary, one `.loadmaster.toml` per repository, a few lines of agent instructions. Removing it means deleting those, `~/.local/state/loadmaster` and `~/.config/loadmaster`. |
-| Status | 0.16, new. Verified with tests, soak tests, and real Claude Code and Codex sessions; see [Status](#status). |
+| Status | 0.17, new. Verified with tests, soak tests, and real Claude Code and Codex sessions; see [Status](#status). |
 | License | MIT or Apache-2.0 |
 
 ## Is it for you?
@@ -78,7 +78,7 @@ Not sure? Record a baseline first and compare; see
 
 ## Status
 
-loadmaster is new (0.16). What has been verified:
+loadmaster is new (0.17). What has been verified:
 
 - Integration tests that start real `loadmaster` processes check that the
   capacity is never exceeded (from the tasks' own records), that no job is
@@ -150,6 +150,14 @@ loadmaster is new (0.16). What has been verified:
   sandbox, `status`, waiting behind other agents' jobs, reclaiming dead ones
   and `cancel` from a later command all worked, and the PreToolUse hook below
   blocked `npx vitest run` while letting `loadmaster run lint` through.
+- Fresh Claude Code and Codex sessions, given only the instruction line, on
+  thirteen scenarios built from that project's transcripts (logs of checks
+  run in parallel, a check failing under load outside the queue, a guard
+  test, other checkouts' jobs in line), three runs each, against 0.16.1: what
+  they read of wait lines in logs fell to 28%, a check that failed under
+  outside load got through 6 of 6 times instead of 1, a guard test's refusal
+  was no longer reported as a warning, and `status` answered in one call with
+  10 to 41% of its output. See [eval/agents](eval/agents/README.md).
 
 Not verified yet: weeks of real use. loadmaster only starts commands, so other
 tools should work too, but see [Limitations](#limitations) for tools that use
@@ -166,7 +174,7 @@ arm64, statically linked) are on the
 mise use -g github:ktanaka101/loadmaster
 ```
 
-Append `@0.16.1` to pin a version. Without mise, download the archive for your
+Append `@0.17.0` to pin a version. Without mise, download the archive for your
 platform, such as `loadmaster-aarch64-apple-darwin.tar.gz`, and put the
 `loadmaster` binary it contains on your `PATH`.
 
@@ -178,7 +186,7 @@ another distribution, are not seen. This has not been tested yet.
 To build from source instead (Rust 1.88 or later):
 
 ```bash
-cargo install --locked --git https://github.com/ktanaka101/loadmaster --tag v0.16.1
+cargo install --locked --git https://github.com/ktanaka101/loadmaster --tag v0.17.0
 ```
 
 ## Quick start
