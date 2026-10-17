@@ -493,10 +493,59 @@ impl Wait {
     pub fn waits_for(&self) -> String {
         join_and(self.short.iter().map(Shortage::to_string).collect())
     }
+
+    /// [`Wait::waits_for`], naming the jobs that use the cores too, e.g. "2
+    /// cores (3 of 4 in use by #41 `ui`)": for a list that may not show
+    /// every running job.
+    pub fn waits_for_by_name(&self) -> String {
+        join_and(self.short.iter().map(|s| Named(s).to_string()).collect())
+    }
+
+    /// Every job its reasons name, in the order they name them, each once.
+    pub fn jobs(&self) -> Vec<JobId> {
+        let mut ids = Vec::new();
+        for shortage in &self.short {
+            let (named, limit_by) = match &shortage.cause {
+                Cause::InUse { by, limit_by, .. } => (by.iter().collect::<Vec<_>>(), limit_by),
+                Cause::BesideStart {
+                    start,
+                    beside,
+                    limit_by,
+                    ..
+                } => (
+                    std::iter::once(start)
+                        .chain(beside.iter().flatten())
+                        .collect(),
+                    limit_by,
+                ),
+            };
+            for job in named.into_iter().chain(limit_by) {
+                if !ids.contains(&job.id) {
+                    ids.push(job.id);
+                }
+            }
+        }
+        ids
+    }
+}
+
+/// A shortage worded with the jobs that use the cores named too.
+struct Named<'a>(&'a Shortage);
+
+impl fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.describe(f, true)
+    }
 }
 
 impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.describe(f, false)
+    }
+}
+
+impl Shortage {
+    fn describe(&self, f: &mut fmt::Formatter<'_>, name_cores: bool) -> fmt::Result {
         let whole = matches!(self.cause, Cause::InUse { limit, outside: None, .. }
             if self.need == Need::Cores && self.amount == limit && limit > 1);
         write!(f, "{}", quantity(&self.need, self.amount, whole))?;
@@ -517,8 +566,9 @@ impl fmt::Display for Shortage {
                 } else {
                     write!(f, " ({used} of {limit} in use")?;
                 }
-                // Every running job uses cores: naming them says nothing.
-                if self.need != Need::Cores && !by.is_empty() {
+                // Every running job uses cores: naming them says nothing
+                // where every one is listed.
+                if (name_cores || self.need != Need::Cores) && !by.is_empty() {
                     write!(f, " by {}", list_jobs(by))?;
                 }
                 limit_by(f, smaller)?;

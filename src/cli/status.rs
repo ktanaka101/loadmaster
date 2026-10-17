@@ -131,11 +131,54 @@ pub(crate) fn status(args: StatusArgs) -> Result<i32> {
             snapshot.reaped.len()
         );
     }
+    // In a checkout, its jobs and the jobs ahead of them or in their way,
+    // unless every job is asked for: what an agent asks of `status` is what its own checks wait
+    // for, and behind whom. The jobs of 0.12 to 0.14 are explained by their
+    // own loadmaster, so what is in whose way is not known here.
+    let shown = here
+        .as_deref()
+        .filter(|_| !args.all && ours)
+        .map(|here| in_their_way(&snapshot.jobs, &explained, here));
+    let (listed, rest): (Vec<&Job>, Vec<&Job>) = snapshot
+        .jobs
+        .iter()
+        .partition(|job| shown.as_ref().is_none_or(|ids| ids.contains(&job.id)));
+    let lines = job_lines(
+        &listed,
+        &explained,
+        here.as_deref(),
+        &usual,
+        shown.is_some(),
+    );
     if snapshot.jobs.is_empty() {
         out += "no jobs\n";
-    } else {
+    } else if shown.is_none() {
         out += "\njobs, in line order:\n";
-        out += &job_lines(&snapshot.jobs, &explained, here.as_deref(), &usual);
+        out += &lines;
+    } else if listed.is_empty() {
+        out += &format!(
+            "\nno jobs of this checkout; {} of other checkouts ({}): `loadmaster status --all` \
+             lists them\n",
+            count_jobs(rest.len()),
+            states(&rest)
+        );
+    } else {
+        out += "\njobs of this checkout, in line order, with the jobs ahead of them or in \
+                their way:\n";
+        out += &lines;
+        if !rest.is_empty() {
+            let (s, are) = if rest.len() == 1 {
+                ("", "is")
+            } else {
+                ("s", "are")
+            };
+            out += &format!(
+                "{} more job{s}, of other checkouts, {are} neither ahead of these nor holding \
+                 what they wait for ({}): `loadmaster status --all` lists every job\n",
+                rest.len(),
+                states(&rest)
+            );
+        }
     }
     out += &recent_lines(&recent);
     print(&out);
@@ -205,19 +248,79 @@ pub(crate) fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
     }
 }
 
+/// The jobs of the checkout `here`, and for each of them that waits, the
+/// jobs its line refers to: those ahead of it that have not started, and
+/// those its wait names (what holds what it waits for, the job ahead it would
+/// not fit beside, the jobs whose records set its limits).
+fn in_their_way(
+    jobs: &[Job],
+    explained: &[(JobId, Admission, Option<u32>)],
+    here: &Path,
+) -> Vec<JobId> {
+    let mut ids: Vec<JobId> = Vec::new();
+    for (at, job) in jobs.iter().enumerate() {
+        if job.checkout != here {
+            continue;
+        }
+        ids.push(job.id);
+        if job.state != JobState::Waiting || job.measure_only {
+            continue;
+        }
+        if let Some((_, Admission::Waiting(wait), _)) =
+            explained.iter().find(|(id, _, _)| *id == job.id)
+        {
+            ids.extend(
+                jobs[..at]
+                    .iter()
+                    .filter(|ahead| ahead.state != JobState::Running)
+                    .map(|ahead| ahead.id),
+            );
+            ids.extend(wait.jobs());
+        }
+    }
+    ids
+}
+
+/// "1 job", "3 jobs".
+fn count_jobs(n: usize) -> String {
+    format!("{n} job{}", if n == 1 { "" } else { "s" })
+}
+
+/// How many of `jobs` are in each state: "1 running, 2 waiting".
+fn states(jobs: &[&Job]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for job in jobs {
+        let (state, _) = shown_state(job);
+        match counts.iter_mut().find(|(s, _)| *s == state) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((state, 1)),
+        }
+    }
+    let order = ["running", "orphaned", "lingering", "waiting", "parked"];
+    counts.sort_by_key(|(state, _)| order.iter().position(|s| s == state));
+    counts
+        .iter()
+        .map(|(state, n)| format!("{n} {state}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One line per job, in line order: its state, task, what it holds or may
 /// start with, for how long (and how long it usually runs), where from, and
 /// what an agent needs to know of it: why it waits, until when a parked
-/// place is kept, what holds the slot of one whose loadmaster is gone.
+/// place is kept, what holds the slot of one whose loadmaster is gone. With
+/// `only_here_why`, that is said only of the jobs of the checkout `here`:
+/// the others are listed for being in their way.
 fn job_lines(
-    jobs: &[Job],
+    jobs: &[&Job],
     explained: &[(JobId, Admission, Option<u32>)],
     here: Option<&Path>,
     usual: &Usual,
+    only_here_why: bool,
 ) -> String {
     let now = SystemTime::now();
     let mut out = String::new();
-    for job in jobs {
+    for &job in jobs {
         let (state, at) = shown_state(job);
         let mut line = format!("#{} {state} `{}`", job.id, job.task);
         line += &match job.granted.filter(|_| job.state == JobState::Running) {
@@ -249,9 +352,16 @@ fn job_lines(
         {
             line += &format!(" (usually {})", format_duration(usual.median));
         }
-        line += &format!(", from {}", tilde(&job.dir));
-        if here == Some(job.checkout.as_path()) {
-            line += " (same checkout)";
+        let ours = here == Some(job.checkout.as_path());
+        line += &match (ours, job.dir == job.checkout) {
+            (true, true) => ", from this checkout".to_owned(),
+            (true, false) => format!(", from {} (this checkout)", tilde(&job.dir)),
+            (false, _) => format!(", from {}", tilde(&job.dir)),
+        };
+        if only_here_why && !ours {
+            out += &line;
+            out += "\n";
+            continue;
         }
         let decision = explained.iter().find(|(id, _, _)| *id == job.id);
         let why = match state {
@@ -289,7 +399,7 @@ fn job_lines(
                     format!(
                         "{}; waits for {}",
                         format_ahead(wait.ahead),
-                        wait.waits_for()
+                        wait.waits_for_by_name()
                     )
                 }
             }),

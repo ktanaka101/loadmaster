@@ -2368,3 +2368,51 @@ fn a_parked_place_resumes_only_with_the_same_least() {
     assert!(same.resumed());
     assert_eq!(same.id(), id);
 }
+
+#[test]
+fn a_wait_names_every_job_its_reasons_name_once() {
+    let job = |id: JobId| JobRef {
+        id,
+        task: format!("t{id}"),
+    };
+    let wait = Wait {
+        ahead: 2,
+        short: vec![
+            Shortage {
+                need: Need::Cores,
+                amount: 2,
+                cause: Cause::InUse {
+                    used: 4,
+                    limit: 4,
+                    by: vec![job(1), job(2)],
+                    limit_by: Some(job(3)),
+                    outside: None,
+                },
+            },
+            Shortage {
+                need: Need::Resource("db".to_owned()),
+                amount: 1,
+                cause: Cause::BesideStart {
+                    start: job(4),
+                    used: 2,
+                    limit: 1,
+                    beside: Some(vec![job(2), job(5)]),
+                    limit_by: None,
+                },
+            },
+        ],
+    };
+    assert_eq!(wait.jobs(), vec![1, 2, 3, 4, 5]);
+    // The cores' holders are named only where asked for.
+    assert_eq!(
+        wait.waits_for(),
+        "2 cores (4 of 4 in use; the limit is the one #3 `t3` got in line with) and `db` (2 \
+         of 1 could be in use when #4 `t4` starts, beside #2 `t2` and #5 `t5`)"
+    );
+    assert!(
+        wait.waits_for_by_name()
+            .starts_with("2 cores (4 of 4 in use by #1 `t1` and #2 `t2`; the limit"),
+        "{}",
+        wait.waits_for_by_name()
+    );
+}

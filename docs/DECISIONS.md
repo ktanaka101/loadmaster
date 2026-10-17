@@ -87,7 +87,7 @@ terminal.
   times and `tune` count a task by its repository (its main git directory,
   read from `.git` without running git, and the place of the config in it)
   and by its setting and arguments (one file of a suite says little about
-  the whole suite); per-checkout things (`(same checkout)`, what ended
+  the whole suite); per-checkout things (`this checkout`, what ended
   lately) stay per checkout. Grouping by checkout, as first written, left an
   agent working in worktrees with almost no history: of 4248 checks on the
   first user's machine, 6 were of its main checkout and 89 of its
@@ -99,8 +99,32 @@ terminal.
   narrows what is counted, while here it would claim checks, those of any
   repository whose path holds the text too, and the need passes within days
   as 0.16's records, which carry their workload, build up.
-- **`same checkout`, not "yours".** Several agents can work in one checkout,
-  and `cancel --here` stops all their jobs: the mark says what is known.
+- **`this checkout`, not "yours".** Several agents can work in one checkout,
+  and `cancel --here` stops all their jobs: the mark says what is known (in
+  `status --json`, `same_checkout`).
+- **`status` answers for the checkout it is run from.** What an agent asks of
+  `status` is what its own checks wait for, and behind which jobs. Run in a
+  checkout, it lists that checkout's jobs and every job their lines refer
+  to: the jobs ahead of a waiting one that have not started, which its
+  "2 jobs ahead" counts, and the jobs its wait names, those that hold what
+  it waits for (cores too, which the full list left unnamed since every
+  running job was on it) and the job ahead it would not fit beside when
+  that one starts. The rest is one line that says why they do not matter
+  to these (neither ahead of them nor holding what they wait for), with the
+  command that lists them. A job shown for being ahead or in the way is
+  shown without why it waits itself, so the list stays to what this
+  checkout's jobs wait behind; `--all`, and `status` outside any checkout,
+  list every job, and `--json` always does, as tools that read it expect.
+  Two tries, measured with fresh Claude Code and Codex sessions on queues
+  they had not seen, fell short in ways that shaped this. The first kept
+  this checkout's lines as they were ("1 job ahead; waits for 2 cores (4 of
+  4 in use)") and counted the other checkouts' jobs: agents asked behind
+  whom their job waited could not tell, ran `--all`, and read more than
+  before. The second named the jobs in the way but hid a job ahead that was
+  not, so "2 jobs ahead" showed one; and the guide mentioned `--all`, and
+  the count said only that the rest was "not in their way": agents ran
+  `--all` again. The guide calls `--json` what it is, for programs: Codex,
+  told it was "for tools", read the JSON, several times the text.
 
 ## The task runs in its own process group
 
@@ -682,7 +706,7 @@ would not fit beside a job ahead when that one starts (it names that job,
 says how much could be in use then, and names the jobs beside it when the
 rule found such a set; when the amount is only a bound, it says so rather
 than name a set that may not be able to run). `status` shows this for every
-waiting job and the waiting messages for their own, in the same words, and
+waiting job it lists and the waiting messages for their own, in the same words, and
 `status --json` as data. The simulation checks, at
 every step, that the explanation agrees with the decision each job gets and
 that every waiting job has a reason.
