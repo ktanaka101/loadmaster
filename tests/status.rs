@@ -428,8 +428,8 @@ fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
     );
     assert!(
         out.contains(
-            "1 more job, of other checkouts, is neither ahead of these nor holding what they \
-             wait for (1 waiting): `loadmaster status --all` lists every job\n"
+            "1 more job, of other checkouts, keeps none of these waiting (1 waiting): \
+             `loadmaster status --all` lists every job\n"
         ),
         "{out}"
     );
@@ -508,10 +508,7 @@ fn a_job_ahead_that_has_not_started_is_shown_when_it_is_in_the_way() {
     );
     // The job `whole` waits for is in nobody's way of this checkout's.
     assert!(
-        out.contains(
-            "1 more job, of other checkouts, is neither ahead of these nor holding what they \
-             wait for (1 running): "
-        ),
+        out.contains("1 more job, of other checkouts, keeps none of these waiting (1 running): "),
         "{out}"
     );
 

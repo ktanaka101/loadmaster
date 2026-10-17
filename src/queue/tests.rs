@@ -2409,10 +2409,10 @@ fn a_wait_names_every_job_its_reasons_name_once() {
         "2 cores (4 of 4 in use; the limit is the one #3 `t3` got in line with) and `db` (2 \
          of 1 could be in use when #4 `t4` starts, beside #2 `t2` and #5 `t5`)"
     );
-    assert!(
-        wait.waits_for_by_name()
-            .starts_with("2 cores (4 of 4 in use by #1 `t1` and #2 `t2`; the limit"),
-        "{}",
-        wait.waits_for_by_name()
+    assert_eq!(
+        wait.waits_for_by_name(),
+        "2 cores (4 of 4 in use by #1 `t1` and #2 `t2`; the limit is the one #3 `t3` got in \
+         line with) and `db` (2 of 1 could be in use when #4 `t4` starts, beside #2 `t2` and #5 \
+         `t5`)"
     );
 }

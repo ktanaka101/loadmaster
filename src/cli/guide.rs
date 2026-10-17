@@ -131,8 +131,8 @@ LOADMASTER_MAX_WAIT (seconds) below it, so loadmaster gives up first and keeps y
    - `passed` or `failed (exit N)`: the check's result. After a `note:` that the CPUs were \
 busy, do what its `loadmaster: next:` line says: that run waits for room first.
    - `gave up ... (exit 75)`: the `loadmaster: next:` line after it says what to run, word for \
-word, and from where; do it right away. The place is kept 120 s for the same task, arguments \
-and settings.
+word, and from where; do it right away. Unless it says no place was kept, the place is kept \
+120 s for the same task, arguments and settings.
    - `loadmaster: error:` (exit 125): loadmaster itself failed; do what its `loadmaster: next:` \
 line says, if it has one; do not retry blindly.
    - `could not start` (exit 126 or 127): the task's program is missing or not executable.

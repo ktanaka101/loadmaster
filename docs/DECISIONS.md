@@ -110,8 +110,9 @@ terminal.
   it waits for (cores too, which the full list left unnamed since every
   running job was on it) and the job ahead it would not fit beside when
   that one starts. The rest is one line that says why they do not matter
-  to these (neither ahead of them nor holding what they wait for), with the
-  command that lists them. A job shown for being ahead or in the way is
+  to these (they keep none of them waiting: a job behind never delays one
+  ahead, and the jobs ahead of a waiting one and those its wait names are
+  all listed), with the command that lists them. A job shown for being ahead or in the way is
   shown without why it waits itself, so the list stays to what this
   checkout's jobs wait behind; `--all`, and `status` outside any checkout,
   list every job, and `--json` always does, as tools that read it expect.
@@ -706,7 +707,8 @@ would not fit beside a job ahead when that one starts (it names that job,
 says how much could be in use then, and names the jobs beside it when the
 rule found such a set; when the amount is only a bound, it says so rather
 than name a set that may not be able to run). `status` shows this for every
-waiting job it lists and the waiting messages for their own, in the same words, and
+waiting job of the checkout it runs in (with `--all` or outside a checkout,
+for every waiting job), the waiting messages for their own, in the same words, and
 `status --json` as data. The simulation checks, at
 every step, that the explanation agrees with the decision each job gets and
 that every waiting job has a reason.

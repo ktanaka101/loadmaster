@@ -167,14 +167,17 @@ pub(crate) fn status(args: StatusArgs) -> Result<i32> {
                 their way:\n";
         out += &lines;
         if !rest.is_empty() {
-            let (s, are) = if rest.len() == 1 {
-                ("", "is")
+            // A job behind never delays one ahead, and every job ahead of a
+            // waiting one, or that its wait names, is listed: the rest keep
+            // none of this checkout's jobs waiting.
+            let (s, keep) = if rest.len() == 1 {
+                ("", "keeps")
             } else {
-                ("s", "are")
+                ("s", "keep")
             };
             out += &format!(
-                "{} more job{s}, of other checkouts, {are} neither ahead of these nor holding \
-                 what they wait for ({}): `loadmaster status --all` lists every job\n",
+                "{} more job{s}, of other checkouts, {keep} none of these waiting ({}): \
+                 `loadmaster status --all` lists every job\n",
                 rest.len(),
                 states(&rest)
             );

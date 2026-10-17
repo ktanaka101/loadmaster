@@ -825,7 +825,7 @@ jobs of this checkout, in line order, with the jobs ahead of them or in their wa
 #41 running `test` with 4 cores, for 3.0s (usually 1m10s), from ~/src/app-wt1
 #43 waiting `e2e` (weight 2), using `e2e-db`, for 2.0s, from ~/src/app-wt2
 #44 waiting `lint` (weight 3), for 1.4s, from this checkout: 1 job ahead; waits for 3 cores (6 of 8 could be in use when #43 `e2e` starts, beside #41 `test`)
-1 more job, of other checkouts, is neither ahead of these nor holding what they wait for (1 running): `loadmaster status --all` lists every job
+1 more job, of other checkouts, keeps none of these waiting (1 running): `loadmaster status --all` lists every job
 
 ended lately, from this checkout:
 #40 `lint` passed in 8.1s (exit 0), 2m ago
