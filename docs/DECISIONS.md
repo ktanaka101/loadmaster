@@ -23,14 +23,18 @@ terminal.
   neighbours counts as one slip). `LOADMASTER_QUIET` leaves out the lines
   that only inform, for a script that wants the task's stderr as it is.
 - **A wait says less, but never nothing for long.** A line every 10 s put 60
-  lines in an agent's context in a 10-minute wait. A waiting run now says
-  so when it starts waiting, when what it waits for or who holds it changes
-  (at most every 15 s), and at least every 60 s: Gemini CLI's shell ends a
-  command that has printed nothing for 5 minutes by default, so a wait with
-  nothing new to say would have been killed (found in review, Codex). Each
-  line names the running jobs it waits behind, how long they have run, and
-  how long they usually run: what an agent decides by whether to wait or to
-  run it in the background.
+  lines in an agent's context in a 10-minute wait. A waiting run says so
+  when it starts waiting, naming the running jobs it waits behind, how long
+  they have run, and how long they usually run: what an agent decides by
+  whether to wait or to run it in the background. Off a terminal it then
+  only says `has waited 4m00s` every 4 minutes: an agent's tool hands the
+  lines over once the command has ended, when the wait is over, and in an
+  evaluation with fresh agents reading the logs of checks run in parallel
+  (0.16.1), the lines about changes (every 15 s at most) and the heartbeat
+  (every 60 s) were 70 to 80% of what they read. Gemini CLI's shell ends a
+  command that has printed nothing for 5 minutes by default (found in
+  review, Codex), hence the 4 minutes. On a terminal, someone reads the
+  lines as they come, and gets the changes and the heartbeat as before.
 - **The binary describes itself.** `loadmaster guide` prints the rules for
   the version installed and this repository's tasks with their
   `description`, usual run time and what passes. An instruction file copied
@@ -906,6 +910,29 @@ line with, as it does its capacity. GPU and memory are not measured:
 there is no portable, unprivileged way to read either per machine, and CPU is
 what checks contend for most.
 
+**Waiting out the load after a failure it may have caused.** The first job
+in line starts with at least its `min_weight` (else its weight) however busy
+the CPU outside the queue, so a check that just failed in that load starts
+straight into it again when the agent runs it again: in an evaluation
+(0.16.1), agents that saw the note ran the check again at once, three times,
+and each run failed the same way, or handed the waiting back to their user;
+they cannot tell when the load ends, and one tool refused a `sleep`. loadmaster
+measures it. So a run of a task whose last run from the same checkout failed
+or was killed, not stopped as asked, while the CPUs were saturated, ran for 3
+s or more, and ended at most 30 minutes ago, waits before getting in line
+until the CPU outside the queue leaves it its weight, as the moving queue
+waits (see [The queue file](#the-queue-file)): nothing of the admission rule
+changes, and no process of another version judges it. It waits 10 minutes at
+most, then gets in line anyway and says so, since the outside work may never
+end; within `--max-wait`, which wins, after which it gives up with 75 and no
+place kept. A run that may resume a place kept after giving up does not wait:
+the place would expire meanwhile.
+Only this check waits, only after loadmaster saw it fail in such load, and
+for a bounded time: the reasons a limit on the load average was not taken do
+not apply. The note says so on its `loadmaster: next:` line. A failure in
+under 3 s gets no note: it is no timeout, and what the CPUs did over so short
+a time says little (a 0.2 s type error got one in the evaluation).
+
 ## Nested runs
 
 A `loadmaster run` inside a task (one that sees `LOADMASTER_HELD`) runs
@@ -957,8 +984,18 @@ not every agent has them.
   into another shell of the same checkout therefore passes while its job runs,
   as it does for nested runs. Like the hook, this is a guardrail against
   accidents, not a security boundary.
-- It prints nothing when the check passes, and the reason and how to run the
-  task through loadmaster when it fails.
+- It prints nothing when the check passes. When it fails outside any job, it
+  prints the reason and how to run the task through loadmaster: the agent
+  that ran the guarded script directly reads that. Inside the process group
+  of a running job, the answer is the asking script's: a test that checks a
+  guard refuses prints it in every passing run, and fresh agents reported it
+  to their user as a warning in every trial of an evaluation (0.16.1). So
+  `held` keeps the reason in the state directory, under `refusals/`, for that
+  job, and the job's run says it at its end only if the job failed, when a
+  refusal may be why. The process group, not `LOADMASTER_HELD`, finds the
+  job: a script may clear its environment, and a value copied into another
+  shell is outside the job. It only chooses who reads the reason: whether
+  the check passes is decided as before.
 
 ## Where things run and live
 

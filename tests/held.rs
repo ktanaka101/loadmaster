@@ -166,3 +166,50 @@ fn no_repo_config_is_an_error() {
         stderr(&output)
     );
 }
+
+/// Inside a job, a refusal is the asking script's to act on: the run says
+/// nothing of it if the job passes, and why at its end if it fails, whatever
+/// the script did to its environment.
+#[test]
+fn a_refusal_inside_a_job_is_said_only_if_the_job_fails() {
+    let held = held_cmd();
+    let tasks = "[resources.db]\ncapacity = 1\n".to_owned()
+        + &sh_task("probe", 1, &format!("{held} --uses db; echo held=$?"))
+        + &sh_task(
+            "broken",
+            1,
+            &format!("env -u LOADMASTER_HELD {held}; exit 1"),
+        );
+    let sandbox = Sandbox::new(4, &tasks);
+
+    let output = sandbox.run(&["run", "probe"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "held=1\n");
+    let err = stderr(&output);
+    assert!(!err.contains("not running through"), "{err}");
+    assert!(!err.contains("refused"), "{err}");
+
+    // A file left for the same ID, by a run that did not end in a queue made
+    // anew, is not this job's.
+    std::fs::write(sandbox.state.join("refusals/2"), "stale\n").unwrap();
+    let output = sandbox.run(&["run", "broken"]);
+    assert!(!stderr(&output).contains("stale"), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(!err.contains("not running through"), "{err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines[lines.len() - 2].starts_with(
+            "loadmaster: note: inside it, `loadmaster held` refused: LOADMASTER_HELD is not set"
+        ),
+        "{err}"
+    );
+    assert!(lines[lines.len() - 1].contains("`broken` failed"), "{err}");
+    // Nothing is kept for a later job of the same ID.
+    assert!(
+        std::fs::read_dir(sandbox.state.join("refusals"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}

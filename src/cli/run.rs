@@ -2,19 +2,37 @@
 //! nested in a job.
 
 use crate::cli::cancel::cancel_signal;
-use crate::cli::held::holder_here;
+use crate::cli::held::{holder_here, take_refusals};
 use crate::cli::words::{self, who};
 use crate::*;
 use loadmaster::usual::Usual;
+use std::io::IsTerminal;
 
-/// A line at least this often while waiting: some agents' tools end a
-/// command that has said nothing for a while (Gemini CLI's shell, after 5
-/// minutes by default).
+/// A line at least this often while waiting, on a terminal: someone reads
+/// it as it comes.
 const HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// What a job waits for can change often, as short jobs ahead come and go:
-/// a change is said at most this often.
+/// on a terminal, a change is said at most this often.
 const CHANGE_GAP: Duration = Duration::from_secs(15);
+
+/// A line at least this often while waiting, off a terminal, where the
+/// lines are read once the command has ended and only keep it alive: some
+/// agents' tools end a command that has said nothing for a while (Gemini
+/// CLI's shell, after 5 minutes by default).
+const KEEPALIVE: Duration = Duration::from_secs(240);
+
+/// A failure this short is no timeout, whatever the load: what the CPUs did
+/// in it says nothing of why it failed.
+const NOTE_MIN_RUN: Duration = Duration::from_secs(3);
+
+/// How long a run of a task that last failed here on saturated CPUs waits
+/// for the CPU outside the queue, at most, before it gets in line anyway: the
+/// outside work may never end (see [`wait_out_outside_cpu`]).
+const OUTSIDE_HOLD: Duration = Duration::from_secs(600);
+
+/// How long ago that failure may have ended for the run to wait.
+const OUTSIDE_RECENT: Duration = Duration::from_secs(1800);
 
 pub(crate) fn run(args: RunArgs) -> Result<i32> {
     let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
@@ -78,6 +96,21 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
         asked_at: queued_at,
     };
     let rerun = words::rerun(&task.name, args.max_wait, &args.args);
+    if machine.adapt_to_outside_cpu
+        && !machine.measure_only
+        && let Some(share) = failed_saturated(&state_dir, &task.name, &checkout)
+        && !keeps_a_place(&queue, &task.name, &checkout)?
+        && let Err(code) = wait_out_outside_cpu(
+            &queue,
+            task,
+            (machine.capacity, share),
+            (wait_started, max_wait),
+            &signals,
+            (&rerun, &cwd),
+        )?
+    {
+        return Ok(code);
+    }
     let mut ticket = match enqueue_once_moved(
         &queue,
         &request,
@@ -212,10 +245,30 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
             if record.outcome == Outcome::Exited && record.signal.is_none() {
                 record.ok = Some(task.ok_exit_codes.contains(code));
             }
+            // Said only to a run that failed: one that passed handled them.
+            let refusals = take_refusals(&state_dir, record.job);
+            if record.ok == Some(false) || record.signal.is_some() {
+                for refusal in refusals {
+                    say!(
+                        "loadmaster: note: inside it, {refusal}; what asked must run through a \
+                         task that has what it checks for (`loadmaster guide` lists them)"
+                    );
+                }
+            }
             if record.outcome == Outcome::Exited
                 && let Some(note) = saturated_note(&record)
             {
                 say!("{note}");
+                if machine.adapt_to_outside_cpu && !machine.measure_only {
+                    say!(
+                        "loadmaster: next: run `{rerun}` again from {}: it waits for the CPU \
+                         outside the queue to leave `{}` its {} cores (at most {}), then gets in line",
+                        cwd.display(),
+                        task.name,
+                        task.weight,
+                        format_duration(OUTSIDE_HOLD)
+                    );
+                }
             }
             let ran = record.run_ms.map(Duration::from_millis);
             ended = Some(words::ended(&record, *code, ran)).filter(|line| !line.is_empty());
@@ -325,10 +378,11 @@ fn enqueue_once_moved<'q>(
 }
 
 /// Waits for `ticket`'s turn, until `--max-wait` has passed since `started`.
-/// Says so when it starts waiting, when what it waits for or who holds it
-/// changes, and at least every [`HEARTBEAT`]: with who holds what it waits
-/// for, for how long, and how long they usually run (from the history in
-/// `state_dir`).
+/// Says so when it starts waiting: with who holds what it waits for, for how
+/// long, and how long they usually run (from the history in `state_dir`).
+/// On a terminal it says so again when that changes, and at least every
+/// [`HEARTBEAT`]; elsewhere the lines are read after the run, when the wait
+/// is over, so it only says it still waits every [`KEEPALIVE`].
 fn wait_turn(
     (queue, state_dir): (&Queue, &Path),
     ticket: &Ticket,
@@ -340,6 +394,7 @@ fn wait_turn(
     // When the last line was said, and what about.
     let mut said: Option<(Instant, String)> = None;
     let mut usual: Option<Usual> = None;
+    let live = io::stderr().is_terminal();
     loop {
         if let Some(&signal) = signals.take().first() {
             return Ok(Turn::Interrupted(signal));
@@ -364,11 +419,17 @@ fn wait_turn(
                     return Ok(Turn::GaveUp(wait));
                 }
                 let about = words::wait_key(&wait);
-                let due = said.as_ref().is_none_or(|(at, last)| {
-                    at.elapsed() >= HEARTBEAT || (*last != about && at.elapsed() >= CHANGE_GAP)
-                });
+                let due = said
+                    .as_ref()
+                    .is_none_or(|(at, last)| wait_line_due(live, at.elapsed(), *last != about));
                 // Quiet, nothing is said, so nothing is looked up for it.
                 if due && quiet() {
+                    said = Some((Instant::now(), about));
+                } else if due && !live && said.is_some() {
+                    tell!(
+                        "loadmaster: {who} has waited {}; `loadmaster status` says what for",
+                        format_duration(started.elapsed())
+                    );
                     said = Some((Instant::now(), about));
                 } else if due {
                     let usual = usual.get_or_insert_with(|| Usual::load(state_dir));
@@ -389,6 +450,16 @@ fn wait_turn(
             }
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Whether a waiting run says another line, `since` the last one, when what
+/// it waits for has `changed` since.
+fn wait_line_due(live: bool, since: Duration, changed: bool) -> bool {
+    if live {
+        since >= HEARTBEAT || (changed && since >= CHANGE_GAP)
+    } else {
+        since >= KEEPALIVE
     }
 }
 
@@ -443,6 +514,8 @@ fn run_admitted(
     let (db, id) = (state_dir.join(QUEUE_DB_FILE), ticket.id());
     // Runs on another thread, so it opens its own connection.
     let register = move |group| -> Result<()> { Queue::open(&db)?.record_child(id, group) };
+    // Left by a job of the same ID in a queue made anew, whose run did not end.
+    take_refusals(state_dir, ticket.id());
     let cpu_before = process::children_cpu_time();
     let mut child = match runner::spawn(&mut command, register) {
         Ok(child) => child,
@@ -602,10 +675,10 @@ fn machine_busy(before: Option<process::CpuTicks>) -> Option<f64> {
 /// nearly all busy: loadmaster cannot tell why it failed, but a check slowed
 /// that much can run into a timeout of its own or of the caller.
 fn saturated_note(record: &Record) -> Option<String> {
-    let failed = record.signal.is_some() || record.ok == Some(false);
     let busy = record.machine_busy?;
     let cores = process::online_cpus()? as f64;
-    (failed && busy >= report::SATURATED * cores).then(|| {
+    let ran = record.run_ms?;
+    load_failure(record.signal, record.ok, record.stopped, busy / cores, ran).then(|| {
         format!(
             "loadmaster: note: the machine's CPUs were {:.0}% busy while `{}` ran ({busy:.1} \
              of {cores} cores, inside and outside the queue): a check slowed that much can run \
@@ -614,6 +687,141 @@ fn saturated_note(record: &Record) -> Option<String> {
             record.task
         )
     })
+}
+
+/// Whether a run that ended so could have failed from the load: it failed or
+/// was killed, not stopped as asked, with the CPUs `share` busy (of all of
+/// them), and ran long enough (`run_ms`) to be slowed into a timeout.
+fn load_failure(
+    signal: Option<i32>,
+    ok: Option<bool>,
+    stopped: bool,
+    share: f64,
+    run_ms: u64,
+) -> bool {
+    let failed = signal.is_some() || ok == Some(false);
+    failed && !stopped && share >= report::SATURATED && run_ms >= millis(NOTE_MIN_RUN)
+}
+
+/// How busy the CPUs were, as a share, when `task` last ran from `checkout`,
+/// if that run failed from the load as far as loadmaster can tell (see
+/// [`load_failure`]) and ended at most [`OUTSIDE_RECENT`] ago.
+fn failed_saturated(state_dir: &Path, task: &str, checkout: &Path) -> Option<f64> {
+    let entries = history::read_recent(&state_dir.join(HISTORY_FILE), 1 << 20).ok()?;
+    let checkout = checkout.to_string_lossy();
+    let last = entries
+        .iter()
+        .rev()
+        .find(|e| e.task == task && e.checkout.as_deref() == Some(&*checkout))?;
+    let cores = process::online_cpus()? as f64;
+    let run_ms = last.run_ms?;
+    let share = last.machine_busy? / cores;
+    let ended = last.queued_at + last.wait_ms + run_ms;
+    let ago = history::unix_ms(SystemTime::now()).saturating_sub(ended);
+    (last.outcome == Outcome::Exited
+        && load_failure(last.signal, last.ok, last.stopped, share, run_ms)
+        && ago <= millis(OUTSIDE_RECENT))
+    .then_some(share)
+}
+
+/// Whether a job of `task` from `checkout` keeps a place in line after
+/// giving up (`--max-wait`): this run may be the one to resume it, and
+/// waiting first could outlast the place.
+fn keeps_a_place(queue: &Queue, task: &str, checkout: &Path) -> Result<bool> {
+    Ok(queue
+        .snapshot()?
+        .jobs
+        .iter()
+        .any(|job| job.state == JobState::Parked && job.task == task && job.checkout == checkout))
+}
+
+/// Waits, before getting in line, until the CPU busy outside the queue leaves
+/// `task` its weight within `capacity`: its last run here failed while the
+/// CPUs were `share` busy, and started into the same load, as it would be
+/// (a job starts with at least its `min_weight`, else its weight, however
+/// busy the CPU outside), it would likely fail again. The agent cannot wait
+/// that out; loadmaster measures it. At most [`OUTSIDE_HOLD`], since the
+/// outside work may never end, and within `--max-wait`, counted from
+/// `started`; on a signal or giving up, the exit code to end with, no place
+/// kept.
+fn wait_out_outside_cpu(
+    queue: &Queue,
+    task: &Task,
+    (capacity, share): (u32, f64),
+    (started, max_wait): (Instant, Option<Duration>),
+    signals: &Signals,
+    (rerun, dir): (&str, &Path),
+) -> Result<std::result::Result<(), i32>> {
+    let mut said: Option<Instant> = None;
+    loop {
+        if let Some(&signal) = signals.take().first() {
+            return Ok(Err(128 + signal));
+        }
+        let jobs = queue.snapshot()?.jobs;
+        let Some(outside) = queue.outside(&jobs)? else {
+            return Ok(Ok(()));
+        };
+        let limit = outside.cpu_limit(capacity);
+        if limit >= task.weight {
+            return Ok(Ok(()));
+        }
+        // `--max-wait` is the caller's budget: it wins over the hold's own
+        // limit, and a signal that arrived meanwhile wins over both.
+        if max_wait.is_some_and(|max| started.elapsed() >= max) {
+            if let Some(&signal) = signals.take().first() {
+                return Ok(Err(128 + signal));
+            }
+            say!(
+                "loadmaster: `{}` gave up after {}, not yet in line: it waited for the CPU \
+                 outside the queue (exit {EXIT_GAVE_UP}); no place in line was kept",
+                task.name,
+                format_duration(started.elapsed())
+            );
+            say!(
+                "loadmaster: next: run `{rerun}` again from {}: it waits for the CPU outside \
+                 the queue again, then gets in line",
+                dir.display()
+            );
+            return Ok(Err(EXIT_GAVE_UP));
+        }
+        if started.elapsed() >= OUTSIDE_HOLD {
+            say!(
+                "loadmaster: `{}` gets in line after waiting {} for the CPU outside the queue, \
+                 which still leaves it {limit} of its {} cores",
+                task.name,
+                format_duration(started.elapsed()),
+                task.weight
+            );
+            return Ok(Ok(()));
+        }
+        match said {
+            None => {
+                tell!(
+                    "loadmaster: `{}` waits for the CPU outside the queue before getting in \
+                     line: its last run here failed while the CPUs were {:.0}% busy, and {:.1} \
+                     of {} cores are busy outside the queue now; it gets in line once its {} \
+                     cores are free, or after {}",
+                    task.name,
+                    100.0 * share,
+                    outside.busy,
+                    outside.cores,
+                    task.weight,
+                    format_duration(OUTSIDE_HOLD)
+                );
+                said = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() >= KEEPALIVE => {
+                tell!(
+                    "loadmaster: `{}` has waited {} for the CPU outside the queue",
+                    task.name,
+                    format_duration(started.elapsed())
+                );
+                said = Some(Instant::now());
+            }
+            Some(_) => {}
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// A `loadmaster run` inside a task that already holds a slot: it runs
@@ -723,5 +931,24 @@ fn spawn_failure_code(err: &io::Error) -> i32 {
         EXIT_NOT_FOUND
     } else {
         EXIT_CANNOT_EXECUTE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_read_later_only_keeps_alive() {
+        let secs = Duration::from_secs;
+        // On a terminal: changes after the gap, and a heartbeat.
+        assert!(!wait_line_due(true, secs(10), true));
+        assert!(wait_line_due(true, CHANGE_GAP, true));
+        assert!(!wait_line_due(true, secs(59), false));
+        assert!(wait_line_due(true, HEARTBEAT, false));
+        // Off one: no changes, only a line every KEEPALIVE.
+        assert!(!wait_line_due(false, secs(60), true));
+        assert!(!wait_line_due(false, KEEPALIVE - secs(1), true));
+        assert!(wait_line_due(false, KEEPALIVE, false));
     }
 }

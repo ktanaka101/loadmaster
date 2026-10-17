@@ -188,17 +188,23 @@ fn held_can_require_a_resource() {
     let check = format!("{} held --uses db; echo \"held=$?\"", q(Path::new(BIN)));
     let tasks = "[resources.db]\ncapacity = 1\n\n".to_owned()
         + &sh_task("e2e", 1, &check).replace("weight = 1\n", "weight = 1\nuses = { db = 1 }\n")
-        + &sh_task("lint", 1, &check);
+        + &sh_task("lint", 1, &check)
+        + &sh_task("broken", 1, &format!("{check}; exit 1"));
     std::fs::write(sandbox.repo.join(".loadmaster.toml"), tasks).unwrap();
 
     let e2e = sandbox.run(&["run", "e2e"]);
     assert_eq!(stdout(&e2e), "held=0\n", "{}", stderr(&e2e));
+    // The script that asked handled the refusal: nothing to say.
     let lint = sandbox.run(&["run", "lint"]);
     assert_eq!(stdout(&lint), "held=1\n");
+    assert!(!stderr(&lint).contains("does not use"), "{}", stderr(&lint));
+    // A job that fails says why its held was refused.
+    let broken = sandbox.run(&["run", "broken"]);
+    assert_eq!(stdout(&broken), "held=1\n");
     assert!(
-        stderr(&lint).contains("(`lint`) does not use `db`"),
+        stderr(&broken).contains("(`broken`) does not use `db`"),
         "{}",
-        stderr(&lint)
+        stderr(&broken)
     );
 }
 

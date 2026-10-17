@@ -49,8 +49,10 @@ fn jobs_start_with_fewer_cores_while_cpu_is_busy_outside_the_queue() {
     let tasks = sh_task("show", cores, "echo $LOADMASTER_WEIGHT")
         .replacen("cmd = ", "min_weight = 1\ncmd = ", 1)
         + &sh_task("fixed", cores, "echo $LOADMASTER_WEIGHT")
-        // Long enough for the machine's CPU time to be measured.
-        + &sh_task("fail", 1, "sleep 0.5; exit 1");
+        // Long enough to be slowed into a timeout, and measured.
+        + &sh_task("fail", 2, "sleep 3.5; exit 1")
+        // Too short to be: no note.
+        + &sh_task("blip", 1, "sleep 0.5; exit 1");
     let sandbox = Sandbox::new(cores, &tasks);
     // The default: adapt.
     std::fs::write(&sandbox.machine_config, format!("capacity = {cores}\n")).unwrap();
@@ -81,7 +83,12 @@ fn jobs_start_with_fewer_cores_while_cpu_is_busy_outside_the_queue() {
     );
     assert!(status.contains(", so jobs start with at most "), "{status}");
 
-    // A failure while the CPUs are all busy says so.
+    // A failure too short to be a timeout says nothing of the load.
+    let output = sandbox.run(&["run", "blip"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("note:"), "{}", stderr(&output));
+
+    // A failure while the CPUs are all busy says so, and what to do.
     let output = sandbox.run(&["run", "fail"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
@@ -89,7 +96,49 @@ fn jobs_start_with_fewer_cores_while_cpu_is_busy_outside_the_queue() {
         "{}",
         stderr(&output)
     );
+    assert!(
+        stderr(&output).contains("loadmaster: next: run `loadmaster run fail` again from "),
+        "{}",
+        stderr(&output)
+    );
+    // Within `--max-wait`: it gives up, not yet in line.
+    let output = sandbox.run(&["run", "--max-wait", "2", "fail"]);
+    assert_eq!(output.status.code(), Some(75), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("`fail` gave up after 2."),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("not yet in line: it waited for the CPU outside the queue"),
+        "{}",
+        stderr(&output)
+    );
+    // Run again, it waits out of line for the CPU outside the queue, and
+    // starts once that is gone.
+    let mut rerun = sandbox
+        .cmd(&["run", "fail"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(sandbox.path("rerun.err")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_until("the wait for the CPU outside", || {
+        sandbox
+            .read("rerun.err")
+            .contains("`fail` waits for the CPU outside the queue before getting in line")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(!sandbox.read("rerun.err").contains("started"));
     drop(burners);
+    assert_eq!(wait(&mut rerun).code(), Some(1));
+    assert!(
+        sandbox
+            .read("rerun.err")
+            .contains("`fail` started after waiting"),
+        "{}",
+        sandbox.read("rerun.err")
+    );
 
     let history = sandbox.read("state/history.jsonl");
     let records: Vec<serde_json::Value> = history

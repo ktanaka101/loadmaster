@@ -121,14 +121,15 @@ it and makes everyone's checks time out.
 2. One `loadmaster` command per tool call, with nothing chained to it (`; echo $?`, `&& ...`): \
 its exit code is the check's.
 3. Waiting is normal: `loadmaster: #42 `test` is waiting ...` means other jobs use the machine; \
-the lines say what it waits for and behind whom. Do not stop it or start it again. If your tool \
-hands back control or runs it in the background, check on that session; do not start a second \
-one.
+it says what it waits for and behind whom (`loadmaster status` says it now). Do not stop it or \
+start it again. If your tool hands back control or runs it in the background, check on that \
+session; do not start a second one.
 4. Leave room for the wait: a tool timeout must cover the wait, the run and its clean-up. Set \
 LOADMASTER_MAX_WAIT (seconds) below it, so loadmaster gives up first and keeps your place.
 5. Read how it ended from its last `loadmaster:` line, not only the exit code (a task may exit \
 75 or 125 itself):
-   - `passed` or `failed (exit N)`: the check's result.
+   - `passed` or `failed (exit N)`: the check's result. After a `note:` that the CPUs were \
+busy, do what its `loadmaster: next:` line says: that run waits for room first.
    - `gave up ... (exit 75)`: the `loadmaster: next:` line after it says what to run, word for \
 word, and from where; do it right away. The place is kept 120 s for the same task, arguments \
 and settings.

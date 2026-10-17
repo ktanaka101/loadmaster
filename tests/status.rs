@@ -109,6 +109,46 @@ fn waiting_job_reports_progress_on_stderr() {
     wait(&mut holder);
 }
 
+/// Off a terminal the lines are read once the run has ended: a change of who
+/// holds the cores, past the gap a terminal gets it after, is not said.
+#[test]
+fn a_wait_off_a_terminal_says_one_line() {
+    let probe = Sandbox::new(4, "");
+    let tasks = sh_task("one", 4, &probe.hold_script("one"))
+        + &sh_task("two", 4, &probe.hold_script("two"))
+        + &sh_task("test", 4, "true");
+    std::fs::write(probe.repo.join(".loadmaster.toml"), tasks).unwrap();
+    let sandbox = probe;
+    let mut one = sandbox.spawn(&["run", "one"]);
+    wait_until("the first holder", || sandbox.started("one"));
+    let mut two = sandbox.spawn(&["run", "two"]);
+    wait_until("the second in line", || sandbox.job("two").is_some());
+    let mut waiter = sandbox
+        .cmd(&["run", "test"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(sandbox.path("waiter.err")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_until("the waiting message", || {
+        sandbox.read("waiter.err").contains("is waiting")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(16));
+    sandbox.release("one");
+    wait_until("the second holder", || sandbox.started("two"));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    sandbox.release("two");
+    assert!(wait(&mut waiter).success());
+    let err = sandbox.read("waiter.err");
+    let waits = err
+        .lines()
+        .filter(|l| l.contains("is waiting") || l.contains("has waited"))
+        .count();
+    assert_eq!(waits, 1, "{err}");
+    assert!(err.contains("`test` started after waiting"), "{err}");
+    wait(&mut one);
+    wait(&mut two);
+}
+
 /// Many processes opening a brand-new queue at once must all succeed: SQLite
 /// switches to WAL without consulting the busy timeout, which used to surface
 /// as an occasional "database is locked".

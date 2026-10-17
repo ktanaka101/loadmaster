@@ -219,8 +219,9 @@ loadmaster status
 
 Every run says on stderr which job it is and how it ended
 (``loadmaster: #42 `test` started``, ``loadmaster: #42 `test` passed in 1m10s (exit 0)``).
-While a job waits, it says what it waits for and behind whom, when that
-changes and at least once a minute, such as
+While a job waits, it says what it waits for and behind whom when it
+starts waiting (on a terminal, also when that changes and at least once a
+minute), such as
 ``loadmaster: #42 `test` is waiting (weight 4, 2 jobs ahead) for 4 cores (6 of 8 in use); running: #41 `e2e` for 1m02s (usually 3m10s)``.
 The task's stdout and stderr pass straight through and loadmaster exits with
 the task's exit code. `loadmaster guide` tells an agent all of this, and
@@ -602,10 +603,15 @@ line, the process that later reclaims the job writes one with outcome `lost`.
   says so on stderr; a task that sizes its workers by it
   (`--maxWorkers=$LOADMASTER_WEIGHT`) runs fewer of them rather than crowding
   a busy machine into timeouts. A task that runs keeps what it started with.
-  When a task fails or is killed while the CPUs were 95% busy or more,
-  `loadmaster run` notes it on stderr, since a check slowed that much can run
-  into a timeout, and `loadmaster report` counts such checks. loadmaster
-  cannot tell why a check failed, so it does not retry it or change weights.
+  When a task that ran for 3 s or more fails or is killed while the CPUs
+  were 95% busy or more, `loadmaster run` notes it on stderr, since a check
+  slowed that much can run into a timeout, and `loadmaster report` counts
+  such checks. loadmaster cannot tell why a check failed, so it does not
+  retry it or change weights. But it knows the run would start into the
+  same load: the next run of that task from that checkout, within 30
+  minutes, waits before getting in line until the CPU outside the queue
+  leaves it its weight, at most 10 minutes (and within `--max-wait`), and the
+  note's `loadmaster: next:` line says so.
 - **Why a job waits** is worked out by the admission rule itself, which
   `loadmaster status` and the waiting messages report: a dimension in use by
   the running jobs ahead (or those about to start), or one it would not fit
@@ -686,9 +692,12 @@ written, briefly, in the same words each time.
     its weight, and how long it waited);
   - `#42 `test` is waiting (weight 4, 1 job ahead) for 4 cores (8 of 8 in
     use); running: #41 `e2e` for 1m02s (usually 3m10s)` when it starts to
-    wait, then when what it waits for or who holds it changes (at most every
-    15 s), and at least every 60 s (some agents' tools end a command that has
-    said nothing for a while);
+    wait. Off a terminal, where an agent's tool reads the lines once the
+    command has ended, it then only says `#42 `test` has waited 4m00s`
+    every 4 minutes, since some tools end a command that has said nothing
+    for a while; `loadmaster status` says what it waits for now. On a
+    terminal it says so again when what it waits for or who holds it changes
+    (at most every 15 s), and at least every 60 s;
   - `#42 `test` passed in 2m03s (exit 0; waited 12s)` when it ends: `passed`,
     `failed`, `stopped as asked`, `was killed by SIG...`, `left the line
     without running` or `could not start`, with the exit code, so that a
@@ -793,9 +802,10 @@ written, briefly, in the same words each time.
   already does this, so you should rarely need it.
 - `held`: exit with 0 if this process runs inside a loadmaster job started
   from this checkout (and, with `--uses`, using that resource), and with 1
-  if not, saying why and, on a `loadmaster: next:` line, to run it with
-  `loadmaster run` instead; see [Guarding a script](#guarding-a-script). Its
-  own failures exit with 125.
+  if not; outside any job, saying why and, on a `loadmaster: next:` line,
+  to run it with `loadmaster run` instead, and inside a job's process group,
+  leaving that to the job's run, which says it only if the job fails; see
+  [Guarding a script](#guarding-a-script). Its own failures exit with 125.
 
 ```text
 $ loadmaster status
@@ -960,8 +970,11 @@ loadmaster held || exit 1
 
 `loadmaster held` succeeds when `LOADMASTER_HELD`, which every task gets,
 names a running job that was started from the same checkout (the directory
-with `.loadmaster.toml`); nested runs count. Otherwise it exits with 1 and
-says why on stderr, including how to run the task through loadmaster. This
+with `.loadmaster.toml`); nested runs count. Otherwise it exits with 1. Run
+outside any job, it says why on stderr, including how to run the task
+through loadmaster. Inside a running job's process group (a test that checks
+a guard refuses, say), the answer is the script's: it says nothing then, and
+the job's run says why at its end only if the job fails. This
 works whatever starts the script, unlike permission rules and hooks, which
 only see an agent's own commands. A stale or made-up `LOADMASTER_HELD`, or one
 from another checkout, fails; one copied into another shell of the same
