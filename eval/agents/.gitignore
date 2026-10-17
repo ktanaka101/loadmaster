@@ -1,0 +1,10 @@
+# Made by runs, or of this machine: binaries under test, sandboxes and
+# transcripts, results, log templates, the CPU calibration.
+bin/
+runs/
+results/
+templates/
+archive/
+calibration.json
+*.log
+__pycache__/
