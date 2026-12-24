@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::history::{self, HISTORY_FILE};
 use crate::json;
 use crate::process;
-use crate::queue::{self, Admission, Decision, Job, JobId, JobState, PARK_TTL, other_queues};
+use crate::queue::{self, Admission, Decision, Job, JobId, JobState, PARK_TTL};
 use crate::report::{self, Check, CheckResult, format_duration};
 use crate::run::name_group;
 use crate::usual::{self, Usual};
@@ -42,16 +42,7 @@ pub fn run(args: Args) -> Result<i32> {
     } else {
         None
     };
-    // Until the queue has moved to this version's protocol, the jobs in it
-    // are those of 0.12 to 0.14, which their own loadmaster admits by its
-    // rule.
-    let moving = snapshot.moving;
-    let ours = snapshot.protocol == queue::PROTOCOL;
-    let explained = if ours {
-        queue::explain(&snapshot.jobs, outside)
-    } else {
-        Vec::new()
-    };
+    let explained = queue::explain(&snapshot.jobs, outside);
     // The checkout this is run from, if any: its jobs are marked, and what
     // became of its latest checks is told.
     let here = env::current_dir()
@@ -66,15 +57,12 @@ pub fn run(args: Args) -> Result<i32> {
         recent_checks(&entries, here, &snapshot.jobs)
     });
     if args.json {
-        let others = queue::jobs_in_other_queues(&state_dir);
         let value = json::status(&json::Status {
             machine: &machine,
             snapshot: &snapshot,
             outside,
             resources: &resources_in_use(&snapshot.jobs, &machine),
-            others: &others,
             explained: &explained,
-            moving,
             here: here.as_deref(),
             usual: &usual,
             recent: &recent,
@@ -101,9 +89,7 @@ pub fn run(args: Args) -> Result<i32> {
             outside.busy, outside.cores
         );
         let limit = outside.cpu_limit(machine.capacity);
-        // Until the queue has moved, its jobs start by their own
-        // loadmaster's rule, not this one.
-        if limit < machine.capacity && ours {
+        if limit < machine.capacity {
             out += &format!(
                 ", so jobs start with at most {limit} cores, or the least they may start with \
                  if that is more (their min_weight, else their weight)"
@@ -121,28 +107,6 @@ pub fn run(args: Args) -> Result<i32> {
         }
         out += "\n";
     }
-    if let Some(others) = other_queues(&state_dir) {
-        out += &format!("{others}\n");
-    }
-    match moving {
-        Some(left) => {
-            out += &format!(
-                "the queue is moving to the admission protocol of loadmaster 0.15 and later: \
-                 new runs wait until the {left} job(s) of loadmaster 0.12 to 0.14 in it are \
-                 done, which their own loadmaster admits; give every agent 0.15 or later\n"
-            );
-        }
-        None if !ours => {
-            out += &format!(
-                "the queue keeps the admission protocol of loadmaster 0.12 to 0.14, which admits \
-                 the {} job(s) in it: the first `loadmaster run` of this version closes it to \
-                 new jobs, so runs of 0.12 to 0.14 fail from then on, and moves it to that of \
-                 0.15 and later once they are done; give every agent 0.15 or later at once\n",
-                snapshot.jobs.len()
-            );
-        }
-        None => {}
-    }
     if machine.measure_only {
         out += "measure-only: jobs start at once and are only recorded (see `loadmaster report`)\n";
     }
@@ -154,11 +118,10 @@ pub fn run(args: Args) -> Result<i32> {
     }
     // In a checkout, its jobs and the jobs ahead of them or in their way,
     // unless every job is asked for: what an agent asks of `status` is what its own checks wait
-    // for, and behind whom. The jobs of 0.12 to 0.14 are explained by their
-    // own loadmaster, so what is in whose way is not known here.
+    // for, and behind whom.
     let shown = here
         .as_deref()
-        .filter(|_| !args.all && ours)
+        .filter(|_| !args.all)
         .map(|here| in_their_way(&snapshot.jobs, &explained, here));
     let (listed, rest): (Vec<&Job>, Vec<&Job>) = snapshot
         .jobs

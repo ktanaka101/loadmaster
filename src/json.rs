@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::config::MachineConfig;
 use crate::process;
 use crate::queue::{
-    Admission, Cause, Decision, Job, JobId, JobRef, JobState, Need, OtherQueue, Outside, Shortage,
+    Admission, Cause, Decision, Job, JobId, JobRef, JobState, Need, Outside, PROTOCOL, Shortage,
     Snapshot, Use, Wait,
 };
 use crate::report::Check;
@@ -29,13 +29,9 @@ pub struct Status<'a> {
     pub outside: Option<Outside>,
     /// Each machine-wide resource in use: name, used, capacity.
     pub resources: &'a [(&'a str, u64, Option<u32>)],
-    pub others: &'a [OtherQueue],
     /// The admission rule's decision for every job not running, with the
     /// cores a job that may start starts with.
     pub explained: &'a [Decision],
-    /// The jobs of 0.12 to 0.14 left in a queue that is moving to this
-    /// version's admission protocol, if it is.
-    pub moving: Option<usize>,
     /// The checkout `status` was run from, if any.
     pub here: Option<&'a Path>,
     /// How long jobs usually run.
@@ -69,8 +65,8 @@ pub fn status(status: &Status) -> Value {
         .collect();
     json!({
         "format": FORMAT,
-        "protocol": status.snapshot.protocol,
-        "moving": status.moving.map(|left| json!({ "left": left })),
+        "protocol": PROTOCOL,
+        "moving": null,
         "capacity": machine.capacity,
         "capacity_source": machine.capacity_source.to_string(),
         "measure_only": machine.measure_only,
@@ -86,13 +82,7 @@ pub fn status(status: &Status) -> Value {
             "in_use": used,
             "capacity": capacity,
         })).collect::<Vec<_>>(),
-        "other_queues": status.others.iter().map(|other| json!({
-            "file": other.file,
-            "readable": other.jobs.is_some(),
-            "running": other.jobs.as_ref().map(|jobs| &jobs.running),
-            "waiting": other.jobs.as_ref().map(|jobs| &jobs.waiting),
-            "parked": other.jobs.as_ref().map(|jobs| &jobs.parked),
-        })).collect::<Vec<_>>(),
+        "other_queues": [],
         "reclaimed": status.snapshot.reaped.len(),
         "jobs": jobs,
         "recent": status.recent.iter().map(|check| json!({
@@ -207,20 +197,22 @@ fn scenario_job(value: &Value) -> Result<Job, String> {
             _ => None,
         },
         state_since: None,
-        // Without one, as a job of 0.12 to 0.14 recorded it.
+        // Its weight if none, as in a config.
         min_weight: match &value["min_weight"] {
-            Value::Null => None,
-            v => Some(number(v).ok_or_else(|| missing("min_weight"))?),
+            Value::Null => get("weight")?,
+            v => number(v).ok_or_else(|| missing("min_weight"))?,
         },
     })
-    .and_then(|job| match job.min_weight {
+    .and_then(|job| {
         // As in a config; above the capacity, like a weight, it counts as
         // all of it.
-        Some(least) if !(1..=job.weight).contains(&least) => Err(format!(
-            "job #{id} has min_weight {least}, which is not from 1 to its weight {}",
-            job.weight
-        )),
-        _ => Ok(job),
+        if (1..=job.weight).contains(&job.min_weight) {
+            return Ok(job);
+        }
+        Err(format!(
+            "job #{id} has min_weight {}, which is not from 1 to its weight {}",
+            job.min_weight, job.weight
+        ))
     })
 }
 

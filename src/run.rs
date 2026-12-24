@@ -20,7 +20,7 @@ use crate::history::{self, HISTORY_FILE, Outcome, Record, millis};
 use crate::process::{self, ProcessId};
 use crate::queue::{
     self, Admission, Cause, JobId, JobRequest, JobState, PARK_TTL, QUEUE_DB_FILE, Queue, Snapshot,
-    Ticket, Use, Wait, other_queues,
+    Ticket, Use, Wait,
 };
 use crate::report::{self, format_duration};
 use crate::runner::{self, HELD_ENV, Signals, SpawnError, WEIGHT_ENV};
@@ -115,11 +115,6 @@ pub fn run(args: Args) -> Result<i32> {
 
     let signals = Signals::install().map_err(|e| Error::io("cannot install signal handlers", e))?;
     let (state_dir, queue) = queue::open()?;
-    if !machine.measure_only
-        && let Some(others) = other_queues(&state_dir)
-    {
-        say!("loadmaster: warning: {others}; give every agent on this machine 0.12 or later");
-    }
     let owner = ProcessId::current().map_err(|e| Error::io("cannot identify this process", e))?;
     let display = display_command(&task.cmd, &args.args);
     // Both clocks start here, so wait times include getting in line, and
@@ -156,18 +151,7 @@ pub fn run(args: Args) -> Result<i32> {
     {
         return Ok(code);
     }
-    let mut ticket = match enqueue_once_moved(
-        &queue,
-        &request,
-        owner,
-        task,
-        (wait_started, max_wait),
-        &signals,
-        (&rerun, &cwd),
-    )? {
-        Ok(ticket) => ticket,
-        Err(code) => return Ok(code),
-    };
+    let mut ticket = queue.enqueue(&request, owner)?;
     if ticket.resumed() {
         tell!(
             "loadmaster: {} resumed its place in line",
@@ -368,58 +352,6 @@ enum Turn {
     },
     GaveUp(Wait),
     Interrupted(i32),
-}
-
-/// Gets in line, once the queue has moved to this version's admission
-/// protocol: while jobs of 0.12 to 0.14 finish in it, nothing gets in (see
-/// [`Error::QueueMoving`]). Gives up as `--max-wait` says, counted from
-/// `started`, or on a signal, with the exit code to end with: no place was
-/// kept, so `rerun`, from `dir`, gets in line anew.
-fn enqueue_once_moved<'q>(
-    queue: &'q Queue,
-    request: &JobRequest,
-    owner: ProcessId,
-    task: &Task,
-    (started, max_wait): (Instant, Option<Duration>),
-    signals: &Signals,
-    (rerun, dir): (&str, &Path),
-) -> Result<std::result::Result<Ticket<'q>, i32>> {
-    let mut said: Option<Instant> = None;
-    loop {
-        match queue.enqueue(request, owner) {
-            Err(Error::QueueMoving { left }) => {
-                if let Some(&signal) = signals.take().first() {
-                    return Ok(Err(128 + signal));
-                }
-                if max_wait.is_some_and(|max| started.elapsed() >= max) {
-                    say!(
-                        "loadmaster: `{}` gave up after {}, not yet in line: the queue is still \
-                         moving to the admission protocol of 0.15 ({left} job(s) of loadmaster \
-                         0.12 to 0.14 left) (exit {EXIT_GAVE_UP}); no place in line was kept",
-                        task.name,
-                        format_duration(started.elapsed())
-                    );
-                    say!(
-                        "loadmaster: next: run `{rerun}` again from {}: it gets in line anew \
-                         once the queue has moved",
-                        dir.display()
-                    );
-                    return Ok(Err(EXIT_GAVE_UP));
-                }
-                if said.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
-                    tell!(
-                        "loadmaster: `{}` is waiting to get in line: the queue is moving to the \
-                         admission protocol of 0.15, once the {left} job(s) of loadmaster 0.12 \
-                         to 0.14 in it are done (give every agent 0.15 or later)",
-                        task.name
-                    );
-                    said = Some(Instant::now());
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
-            other => return other.map(Ok),
-        }
-    }
 }
 
 /// Waits for `ticket`'s turn, until `--max-wait` has passed since `started`.

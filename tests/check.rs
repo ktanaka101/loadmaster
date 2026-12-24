@@ -123,7 +123,7 @@ fn a_scenario_gives_the_cpu_busy_outside_the_queue() {
     let scenario = |cpu: &str| {
         format!(
             r#"{{"format": 2, "cpu": {cpu}, "jobs": [{{"id": 7, "state": "waiting",
-                "task": "lint", "weight": 4, "cores": null, "uses": {{}},
+                "task": "lint", "weight": 4, "min_weight": 1, "cores": null, "uses": {{}},
                 "checkout": "/repo", "capacity": 8, "adapts_to_outside_cpu": true,
                 "measure_only": false, "pid": 1}}]}}"#
         )
@@ -228,7 +228,7 @@ fn a_scenario_refuses_a_min_weight_not_from_1_to_its_weight() {
         .unwrap();
         sandbox.run(&["check", "--scenario", file.to_str().unwrap()])
     };
-    // Without one, as 0.14 wrote it, and with one; above the capacity, like
+    // Without one, and with one; above the capacity, like
     // the weight, it counts as all of it.
     for min_weight in ["", r#", "min_weight": 2"#, r#", "min_weight": 6"#] {
         let output = judge(min_weight);

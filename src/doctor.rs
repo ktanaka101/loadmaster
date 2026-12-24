@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::{Error, Result};
-use crate::queue::{self, QUEUE_DB_FILE, other_queues};
+use crate::queue::{self, QUEUE_DB_FILE};
 use crate::run::max_wait_from_env;
 use crate::words::{print, tilde};
 
@@ -53,10 +53,7 @@ pub fn run(args: Args) -> Result<i32> {
     match config::state_dir() {
         Ok(dir) => {
             findings.push(writable(&dir));
-            findings.extend(queue_file(&dir));
-            if let Some(others) = other_queues(&dir) {
-                findings.push(note("other queues", others, None));
-            }
+            findings.push(queue_file(&dir));
             let root = repo.as_ref().map(|r| r.dir().to_owned());
             findings.extend(claude_code(
                 &claude_settings(home.as_deref(), root.as_deref()),
@@ -107,9 +104,7 @@ pub fn run(args: Args) -> Result<i32> {
     } else {
         let mut out = "loadmaster doctor: whether loadmaster works for agents here. It changes \
                        no settings and no jobs: it creates and removes a file in the state \
-                       directory, to see whether this process may write there, and reading the \
-                       queue files of 0.11 and before may fold their logs into them, as every \
-                       loadmaster that reads them does.\n\n"
+                       directory, to see whether this process may write there.\n\n"
             .to_owned();
         for finding in &findings {
             out += &format!(
@@ -257,45 +252,20 @@ fn writable(dir: &Path) -> Finding {
 }
 
 /// The queue file in `dir`, as it is.
-fn queue_file(dir: &Path) -> Option<Finding> {
+fn queue_file(dir: &Path) -> Finding {
     const CHECK: &str = "queue";
     let path = dir.join(QUEUE_DB_FILE);
-    Some(match queue::inspect(&path) {
+    match queue::inspect(&path) {
         Ok(None) => ok(CHECK, "none yet: the first run makes it"),
-        Ok(Some(file)) if file.is_new() => ok(CHECK, "not set up yet: the first run does"),
-        Ok(Some(file)) if file.is_current() => ok(
-            CHECK,
-            format!("{}: {} job(s) in it", tilde(&path), file.jobs),
-        ),
-        Ok(Some(file)) if file.is_older() => note(
-            CHECK,
-            format!(
-                "{} keeps the admission protocol of loadmaster 0.12 to 0.14{}: the first \
-                 `loadmaster run` of this version moves it, and from then on older agents' runs \
-                 fail",
-                tilde(&path),
-                if file.closed { ", and is moving" } else { "" }
-            ),
-            Some("give every agent on this machine this version at once".to_owned()),
-        ),
-        Ok(Some(file)) => problem(
-            CHECK,
-            format!(
-                "{} has layout {} and protocol {}, which this version does not know: a later \
-                 loadmaster made it",
-                tilde(&path),
-                file.layout,
-                file.protocol.map_or("none".to_owned(), |p| p.to_string())
-            ),
-            Some("upgrade loadmaster to the version the other agents use".to_owned()),
-        ),
+        Ok(Some(jobs)) => ok(CHECK, format!("{}: {jobs} job(s) in it", tilde(&path))),
+        Err(e @ Error::OtherQueue { .. }) => problem(CHECK, e.to_string(), e.next()),
         Err(e) => found(
             Level::Unknown,
             CHECK,
             format!("{} could not be read: {e}", tilde(&path)),
             None,
         ),
-    })
+    }
 }
 
 /// Claude Code's settings files, from the lowest precedence to the

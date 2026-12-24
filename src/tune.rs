@@ -357,7 +357,7 @@ fn job(rank: usize, a: &Arrival, s: TaskSetting, granted: Option<u32>, capacity:
         stop_signal: libc::SIGTERM,
         granted,
         state_since: None,
-        min_weight: Some(s.min_weight.unwrap_or(s.weight)),
+        min_weight: s.min_weight.unwrap_or(s.weight),
     }
 }
 

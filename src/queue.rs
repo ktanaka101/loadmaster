@@ -27,6 +27,7 @@
 //! record, so the reaper writes one for it (outcome `lost`).
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder};
@@ -47,11 +48,8 @@ use crate::words::say;
 
 pub type JobId = i64;
 
-/// File name of the queue database inside the state directory. The number
-/// is the version of its layout and of the admission rule, the protocol
-/// between the processes that share it: a loadmaster that changes either
-/// uses a new file, never one another version made (but to tell of the jobs
-/// that run there, see [`jobs_in_other_queues`]).
+/// File name of the queue database inside the state directory, whatever its
+/// layout: versions that used different files would not see each other's jobs.
 pub const QUEUE_DB_FILE: &str = "queue-v4.db";
 
 /// How long to wait for another process's lock on the database.
@@ -72,12 +70,6 @@ const CPU_SMOOTH: Duration = Duration::from_secs(10);
 // AUTOINCREMENT: IDs are never reused, so a stale LOADMASTER_HELD can never
 // point at an unrelated newer job.
 //
-// Every layout keeps `jobs.task`, `state` (with 'running' for a job that
-// holds its slot), `owner_pid` and `owner_start` (its loadmaster), and
-// `child_pgid` and `child_start` (its task's process group), as they are
-// here: loadmaster reads them from the queues of other layouts, to tell of
-// the jobs that run there (see [`jobs_in_other_queues`]).
-//
 // `cancel_requests` holds the requests from `loadmaster cancel`, for the
 // job's own loadmaster to act on: in an agent's sandbox, a process may not
 // signal one started by another command. One row per job, kept until the job
@@ -89,12 +81,12 @@ const CPU_SMOOTH: Duration = Duration::from_secs(10);
 // `cpu` holds the last measurement of the cores busy outside the queue (see
 // [`Queue::outside`]), so that the processes that wait take turns measuring.
 //
-// `PRAGMA user_version` is the layout: 1 is the one above (0.12 and 0.13),
-// 2 adds what [`LAYOUT_2`] does. A database of layout 1 is brought up to 2 in
-// place; the queue file itself never changes.
+// `state_since` is when a job entered its state: when it got in line, parked,
+// resumed, started, or was handed over to its task's process group (its
+// loadmaster gave it up). Triggers keep it, so every writer does.
 const SCHEMA: &str = "
 CREATE TABLE jobs (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id       INTEGER PRIMARY KEY AUTOINCREMENT,
     task         TEXT    NOT NULL,
     weight       INTEGER NOT NULL CHECK (weight > 0),
     state        TEXT    NOT NULL CHECK (state IN ('waiting', 'parked', 'running')),
@@ -114,8 +106,21 @@ CREATE TABLE jobs (
     uses         TEXT    NOT NULL,
     adapt_cpu    INTEGER NOT NULL,
     stop_signal  INTEGER NOT NULL,
-    granted      INTEGER
+    granted      INTEGER,
+    state_since  INTEGER,
+    min_weight   INTEGER NOT NULL
 );
+CREATE TRIGGER jobs_enter_state_on_insert AFTER INSERT ON jobs
+BEGIN
+    UPDATE jobs SET state_since = CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
+    WHERE job_id = NEW.job_id;
+END;
+CREATE TRIGGER jobs_enter_state AFTER UPDATE OF state, owner_pid ON jobs
+WHEN NEW.state IS NOT OLD.state OR (NEW.owner_pid IS NULL AND OLD.owner_pid IS NOT NULL)
+BEGIN
+    UPDATE jobs SET state_since = CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
+    WHERE job_id = NEW.job_id;
+END;
 CREATE TABLE cancel_requests (
     job          INTEGER PRIMARY KEY,
     kill         INTEGER NOT NULL,
@@ -128,83 +133,20 @@ CREATE TABLE cpu (
     cores        INTEGER NOT NULL,
     outside      REAL
 );
-PRAGMA user_version = 1;
-";
-
-/// From layout 1 to 2: when each job entered its state (`state_since`, Unix
-/// milliseconds, null where that is not known), kept by triggers so that the
-/// writers of 0.12 and 0.13, which share the file, keep it too; and the
-/// admission protocol the queue's writers keep (see [`PROTOCOL`]).
-///
-/// A job enters its state when it gets in line, parks, resumes, starts, or
-/// is handed over to its task's process group (its loadmaster gives it up).
-/// Of jobs already there, a running job entered it when it started, a parked
-/// one when it parked; when a waiting one did (it may have resumed) is not
-/// known, nor when a handed-over one was.
-const LAYOUT_2: &str = "
-ALTER TABLE jobs ADD COLUMN state_since INTEGER;
-UPDATE jobs SET state_since = CASE
-    WHEN state = 'running' AND owner_pid IS NOT NULL THEN started_at
-    WHEN state = 'parked' THEN parked_at
-END;
-CREATE TRIGGER jobs_enter_state_on_insert AFTER INSERT ON jobs
-BEGIN
-    UPDATE jobs SET state_since = CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
-    WHERE id = NEW.id;
-END;
-CREATE TRIGGER jobs_enter_state AFTER UPDATE OF state, owner_pid ON jobs
-WHEN NEW.state IS NOT OLD.state OR (NEW.owner_pid IS NULL AND OLD.owner_pid IS NOT NULL)
-BEGIN
-    UPDATE jobs SET state_since = CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
-    WHERE id = NEW.id;
-END;
 CREATE TABLE protocol (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
     version      INTEGER NOT NULL
 );
-INSERT INTO protocol (id, version) VALUES (1, 1);
-PRAGMA user_version = 2;
-";
-
-/// Closes a queue of protocol 1 to new jobs, for its move to protocol 2, once
-/// a run of this version asks for a place in it (see [`Queue::enqueue`]): a
-/// trigger, which the writers of 0.12 to 0.14 obey too, though they do not
-/// read the protocol. They finish the jobs they hold; once none is left the
-/// queue moves (see [`LAYOUT_3`]).
-const CLOSE_FOR_PROTOCOL_2: &str = "
-CREATE TRIGGER queue_closed BEFORE INSERT ON jobs
-BEGIN
-    SELECT RAISE(ABORT, 'the queue is moving to the admission protocol of loadmaster 0.15 and later: give every agent on this machine loadmaster 0.15 or later');
-END;
-";
-
-/// From layout 2 to 3, and from protocol 1 to 2, on an empty queue: each job
-/// records the least cores it may start with (`min_weight`), and nothing of
-/// 0.12 to 0.14 can use the queue any more. Their statements name `jobs.id`,
-/// which becomes `job_id` (this version's name the row by `rowid`, which is
-/// the same in both), except their insert, which a trigger refuses for want
-/// of a `min_weight`.
-const LAYOUT_3: &str = "
-DROP TRIGGER IF EXISTS queue_closed;
-ALTER TABLE jobs RENAME COLUMN id TO job_id;
-ALTER TABLE jobs ADD COLUMN min_weight INTEGER;
-CREATE TRIGGER jobs_of_protocol_2 BEFORE INSERT ON jobs WHEN NEW.min_weight IS NULL
-BEGIN
-    SELECT RAISE(ABORT, 'this queue keeps the admission protocol of loadmaster 0.15 and later: give every agent on this machine loadmaster 0.15 or later');
-END;
-UPDATE protocol SET version = 2;
+INSERT INTO protocol (id, version) VALUES (1, 2);
 PRAGMA user_version = 3;
 ";
 
-/// The layout of the database this version reads and writes (see
-/// [`SCHEMA`]).
+/// The layout of the database, its `PRAGMA user_version`.
 const LAYOUT: i64 = 3;
 
 /// The admission protocol every writer of this queue keeps: what a job may
-/// start with and what it must fit beside. 1 is that of 0.12 to 0.14; 2, from 0.15 on, lets a job start
-/// with fewer cores than its weight wherever that fits, which protocol 1
-/// does not protect. Every write transaction checks it first: a queue a later
-/// loadmaster moved to another protocol is an error, never another file.
+/// start with and what it must fit beside. Every write transaction checks it
+/// first: a queue of another protocol is an error, never another file.
 pub const PROTOCOL: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,11 +209,10 @@ pub struct Job {
     /// The cores it started with: its weight, or fewer while CPU was busy
     /// outside the queue. `None` until it starts.
     pub granted: Option<u32>,
-    /// When it entered its state, if that is known (see [`LAYOUT_2`]).
+    /// When it entered its state.
     pub state_since: Option<SystemTime>,
-    /// The least cores it may start with (see [`LAYOUT_3`]); `None` for a
-    /// job of 0.12 to 0.14, in a queue that has not moved yet.
-    pub min_weight: Option<u32>,
+    /// The least cores it may start with.
+    pub min_weight: u32,
 }
 
 /// The CPU busy outside the queue, in cores: all the machine's busy CPU time
@@ -337,14 +278,10 @@ impl Job {
         self.weight.min(self.capacity).max(1)
     }
 
-    /// The least cores it may start with: its `min_weight`; for a job of
-    /// 0.12 to 0.14, one if it adapts to CPU outside the queue, else its
-    /// weight. Like the weight, capped at its capacity.
+    /// The least cores it may start with, like the weight capped at its
+    /// capacity.
     pub fn least(&self) -> u32 {
-        let weight = self.most();
-        self.min_weight
-            .unwrap_or(if self.adapt_cpu { 1 } else { weight })
-            .clamp(1, weight)
+        self.min_weight.clamp(1, self.most())
     }
 
     fn owner_alive(&self) -> bool {
@@ -400,8 +337,8 @@ pub struct JobRequest<'a> {
     pub adapt_cpu: bool,
     /// The task's stop signal.
     pub stop_signal: i32,
-    /// When its run asked for a place. Waiting to get one, for the lock or
-    /// while the queue moves, is part of its wait in every record of it.
+    /// When its run asked for a place. Waiting for the lock is part of its
+    /// wait in every record of it.
     pub asked_at: SystemTime,
 }
 
@@ -643,14 +580,6 @@ pub struct Snapshot {
     pub jobs: Vec<Job>,
     /// Jobs reaped while taking this snapshot.
     pub reaped: Vec<Job>,
-    /// The admission protocol of the queue: 1 while it holds the jobs of
-    /// 0.12 to 0.14, which their own loadmaster admits by its rule, else
-    /// [`PROTOCOL`].
-    pub protocol: i64,
-    /// How many jobs of 0.12 to 0.14 were left, if a run of this version had
-    /// started to move the queue to its protocol (see
-    /// [`CLOSE_FOR_PROTOCOL_2`]).
-    pub moving: Option<usize>,
 }
 
 impl Snapshot {
@@ -737,34 +666,17 @@ impl Queue {
 
     fn create_schema(&self) -> Result<()> {
         // Usually it is there; don't take the write lock then. One this
-        // process may not write is for the caller to report. A queue of
-        // protocol 1 is opened as it is: only getting in line moves it (see
-        // [`Queue::enqueue`]), so that looking at it with this version never
-        // stops 0.12 to 0.14.
-        if self.is_read_only() || matches!(layout(&self.conn)?, 2 | LAYOUT) {
+        // process may not write is for the caller to report.
+        if self.is_read_only() || layout(&self.conn)? != 0 {
             return Ok(());
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         // Again under the lock: another process may have made it since.
-        match layout(&tx)? {
-            0 => tx.execute_batch(&format!("{SCHEMA}{LAYOUT_2}{LAYOUT_3}"))?,
-            // Brought up to date in place, as 0.14 does; 0.12 and 0.13 go on.
-            1 => tx.execute_batch(LAYOUT_2)?,
-            2 | LAYOUT => {}
-            _ => return Err(self.unknown_layout(&tx)),
+        if layout(&tx)? == 0 {
+            tx.execute_batch(SCHEMA)?;
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// The error for a queue of a layout or protocol this version does not
-    /// know: a later loadmaster changed it.
-    fn unknown_layout(&self, conn: &Connection) -> Error {
-        Error::QueueTooNew {
-            path: self.path.clone(),
-            layout: layout(conn).unwrap_or(-1),
-            protocol: protocol(conn).ok().flatten(),
-        }
     }
 
     /// What changes whenever the database does: `PRAGMA data_version`
@@ -781,29 +693,17 @@ impl Queue {
     /// version's layout and protocol: before anything is reaped or changed,
     /// so that a process that opened it before a later loadmaster changed it
     /// writes nothing.
-    /// A queue of protocol 1 counts too: the writers of 0.12 to 0.14 admit
-    /// their jobs in it, and this version reaps, shows and cancels them, but
-    /// gets none of its own in line until it has moved it.
     fn begin(&self) -> Result<Transaction<'_>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        match (layout(&tx)?, protocol(&tx)?) {
-            (LAYOUT, Some(PROTOCOL)) | (2, Some(1)) => {}
-            _ => return Err(self.unknown_layout(&tx)),
-        }
+        check_shared(&tx, &self.path)?;
         Ok(tx)
     }
 
-    /// Runs `f` in a write transaction, after reaping dead jobs, and once a
-    /// queue closed for the move to protocol 2 is empty, after moving it:
-    /// whichever write finds it so ends a move that a run started. Once that
-    /// is committed, logs the reaped jobs that were lost, and returns them
-    /// all.
+    /// Runs `f` in a write transaction, after reaping dead jobs. Once that is
+    /// committed, logs the reaped jobs that were lost, and returns them all.
     fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<(T, Vec<Job>)> {
         let tx = self.begin()?;
         let reaped = reap(&tx)?;
-        if layout(&tx)? != LAYOUT && closed(&tx)? {
-            move_or_close(&tx)?;
-        }
         let value = f(&tx)?;
         tx.commit()?;
         self.log_lost(&reaped);
@@ -892,27 +792,17 @@ impl Queue {
         let checkout = request.checkout.as_os_str().as_bytes();
         let args = serde_json::to_string(request.args).expect("strings always serialize");
         let uses = serde_json::to_string(request.uses).expect("uses always serialize");
-        let (got, _) = self.write(|tx| {
-            // Getting in line is what moves a queue of protocol 1 to this
-            // version's: at once if it is empty, else it is closed to new
-            // jobs, and takes none until it has moved. An answer, not a
-            // failure: what the write reaped stays reaped.
-            if layout(tx)? != LAYOUT {
-                move_or_close(tx)?;
-            }
-            if let Some(left) = moving(tx)? {
-                return Ok(Err(left));
-            }
+        let ((id, resumed), _) = self.write(|tx| {
             let parked: Option<JobId> = tx
                 .query_row(
                     // Only with the same demands: jobs behind may have
                     // started next to what the parked job set aside, and
                     // could delay it if it needed more now.
-                    "SELECT rowid FROM jobs
+                    "SELECT job_id FROM jobs
                  WHERE state = 'parked' AND dir = ?1 AND task = ?2 AND args = ?3
                    AND weight = ?4 AND capacity = ?5 AND uses = ?6 AND checkout = ?7
                    AND adapt_cpu = ?8 AND min_weight = ?9
-                 ORDER BY rowid LIMIT 1",
+                 ORDER BY job_id LIMIT 1",
                     params![
                         dir,
                         request.task,
@@ -927,14 +817,14 @@ impl Queue {
                     |r| r.get(0),
                 )
                 .optional()?;
-            Ok(Ok(match parked {
+            Ok(match parked {
                 Some(id) => {
                     tx.execute(
                         "UPDATE jobs SET state = 'waiting', weight = ?2, command = ?3,
                          owner_pid = ?4, owner_start = ?5, parked_at = NULL,
                          capacity = ?6, measure_only = ?7, checkout = ?8, uses = ?9,
                          stop_signal = ?10
-                     WHERE rowid = ?1",
+                     WHERE job_id = ?1",
                         params![
                             id,
                             request.weight,
@@ -978,9 +868,8 @@ impl Queue {
                     )?;
                     (tx.last_insert_rowid(), false)
                 }
-            }))
+            })
         })?;
-        let (id, resumed) = got.map_err(|left| Error::QueueMoving { left })?;
         Ok(Ticket {
             queue: self,
             id,
@@ -1051,19 +940,8 @@ impl Queue {
 
     /// Reaps dead jobs and returns everything left.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let ((jobs, protocol, left), reaped) = self.write(|tx| {
-            Ok((
-                load_jobs(tx)?,
-                protocol(tx)?.unwrap_or(PROTOCOL),
-                moving(tx)?,
-            ))
-        })?;
-        Ok(Snapshot {
-            jobs,
-            reaped,
-            protocol,
-            moving: left,
-        })
+        let (jobs, reaped) = self.write(|tx| load_jobs(tx))?;
+        Ok(Snapshot { jobs, reaped })
     }
 
     /// Removes jobs nobody holds any more and returns them.
@@ -1086,7 +964,7 @@ impl Queue {
     pub fn record_child(&self, id: JobId, child: ProcessGroup) -> Result<()> {
         let tx = self.begin()?;
         tx.execute(
-            "UPDATE jobs SET child_pgid = ?2, child_start = ?3 WHERE rowid = ?1",
+            "UPDATE jobs SET child_pgid = ?2, child_start = ?3 WHERE job_id = ?1",
             params![id, child.pgid, child.leader_start_time.map(|t| t as i64)],
         )?;
         tx.commit()?;
@@ -1164,7 +1042,7 @@ fn signal_task(tx: &Transaction, job: Job) -> Result<Canceled> {
 }
 
 fn delete_job(tx: &Transaction, id: JobId) -> Result<()> {
-    tx.execute("DELETE FROM jobs WHERE rowid = ?1", [id])?;
+    tx.execute("DELETE FROM jobs WHERE job_id = ?1", [id])?;
     tx.execute("DELETE FROM cancel_requests WHERE job = ?1", [id])?;
     Ok(())
 }
@@ -1199,7 +1077,7 @@ fn record(job: &Job, outcome: Outcome, waited_until: SystemTime) -> Record<'_> {
         ok: None,
         stopped: false,
         granted: job.granted.filter(|&granted| granted < job.weight),
-        min_weight: job.min_weight.filter(|&least| least < job.weight),
+        min_weight: Some(job.min_weight).filter(|&least| least < job.weight),
         // Whether its task declared one is not in the queue.
         sizes_itself: false,
         uses: job
@@ -1345,7 +1223,7 @@ impl Ticket<'_> {
             for (id, cores) in admission::plan(&jobs, outside) {
                 tx.execute(
                     "UPDATE jobs SET state = 'running', started_at = ?2, granted = ?3
-                     WHERE rowid = ?1 AND state = 'waiting'",
+                     WHERE job_id = ?1 AND state = 'waiting'",
                     params![id, now, cores],
                 )?;
             }
@@ -1361,7 +1239,7 @@ impl Ticket<'_> {
         self.queue
             .conn
             .query_row(
-                "SELECT granted FROM jobs WHERE rowid = ?1 AND granted IS NOT NULL",
+                "SELECT granted FROM jobs WHERE job_id = ?1 AND granted IS NOT NULL",
                 [self.id],
                 |r| r.get(0),
             )
@@ -1373,7 +1251,7 @@ impl Ticket<'_> {
         let (started, _) = self.queue.write(|tx| {
             Ok(tx.execute(
                 "UPDATE jobs SET state = 'running', started_at = ?2, granted = weight
-                 WHERE rowid = ?1 AND state = 'waiting'",
+                 WHERE job_id = ?1 AND state = 'waiting'",
                 params![self.id, unix_ms(SystemTime::now())],
             )?)
         })?;
@@ -1402,7 +1280,7 @@ impl Ticket<'_> {
             )?;
         }
         tx.execute(
-            "UPDATE jobs SET owner_pid = NULL, owner_start = NULL WHERE rowid = ?1",
+            "UPDATE jobs SET owner_pid = NULL, owner_start = NULL WHERE job_id = ?1",
             [self.id],
         )?;
         tx.commit()?;
@@ -1418,12 +1296,12 @@ impl Ticket<'_> {
         let parked = tx.execute(
             "UPDATE jobs SET state = 'parked', owner_pid = NULL, owner_start = NULL,
                  parked_at = ?2
-             WHERE rowid = ?1 AND state = 'waiting'",
+             WHERE job_id = ?1 AND state = 'waiting'",
             params![self.id, unix_ms(SystemTime::now())],
         )?;
         let started: bool = tx
             .query_row(
-                "SELECT state = 'running' FROM jobs WHERE rowid = ?1",
+                "SELECT state = 'running' FROM jobs WHERE job_id = ?1",
                 [self.id],
                 |r| r.get(0),
             )
@@ -1613,78 +1491,10 @@ fn read_cpu(conn: &Connection) -> Result<Option<CpuRow>> {
         .optional()?)
 }
 
-/// Whether the schema has been made: the last statement of [`SCHEMA`] marks
-/// it.
-/// Moves a queue of protocol 1 to protocol 2 if it is empty, else closes it
-/// to new jobs until it is (see [`CLOSE_FOR_PROTOCOL_2`]).
-fn move_or_close(tx: &Transaction) -> rusqlite::Result<()> {
-    let empty: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM jobs)", [], |r| r.get(0))?;
-    if empty {
-        tx.execute_batch(LAYOUT_3)
-    } else if !closed(tx)? {
-        tx.execute_batch(CLOSE_FOR_PROTOCOL_2)
-    } else {
-        Ok(())
-    }
-}
-
-/// Whether the queue is closed to new jobs for its move to protocol 2.
-fn closed(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'queue_closed')",
-        [],
-        |r| r.get(0),
-    )
-}
-
-/// The jobs of a queue that a run of this version started to move to
-/// protocol 2 and that has not moved yet: all of 0.12 to 0.14, which hold
-/// their places by protocol 1. `None` if the queue has moved, or no run has
-/// started to move it.
-pub fn moving(conn: &Connection) -> rusqlite::Result<Option<usize>> {
-    if layout(conn)? == LAYOUT || !closed(conn)? {
-        return Ok(None);
-    }
-    conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))
-        .map(|n| Some(n as usize))
-}
-
-/// What a queue file is, as [`inspect`] reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueFile {
-    /// Its layout (see [`SCHEMA`]), 0 if it has none yet.
-    pub layout: i64,
-    /// The admission protocol it records, if any.
-    pub protocol: Option<i64>,
-    /// Whether a run of this version closed it for its move to protocol 2.
-    pub closed: bool,
-    /// How many jobs are in it, live or not.
-    pub jobs: usize,
-}
-
-impl QueueFile {
-    /// Whether nothing has been set up in it yet (a first run killed before
-    /// it did): the next one does.
-    pub fn is_new(&self) -> bool {
-        self.layout == 0
-    }
-
-    /// Whether this version uses it as it is.
-    pub fn is_current(&self) -> bool {
-        self.layout == LAYOUT && self.protocol == Some(PROTOCOL)
-    }
-
-    /// Whether it is one of 0.12 to 0.14, which this version's first run
-    /// moves to its protocol.
-    pub fn is_older(&self) -> bool {
-        matches!(self.layout, 1 | 2) && self.protocol.is_none_or(|p| p == 1)
-    }
-}
-
-/// The queue file at `path`, read without changing it: it is not created,
-/// brought up to date, moved or reaped, and opened read-only, so that not
-/// even its write-ahead log is folded into it. `None` if there is none.
-pub fn inspect(path: &Path) -> rusqlite::Result<Option<QueueFile>> {
+/// How many jobs, live or not, are in the queue at `path`, read without
+/// changing it: it is not created or reaped, and opened read-only, so that not
+/// even its write-ahead log is folded into it. `None` if there is none yet.
+pub fn inspect(path: &Path) -> Result<Option<usize>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -1693,19 +1503,29 @@ pub fn inspect(path: &Path) -> rusqlite::Result<Option<QueueFile>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(1))?;
-    let layout = layout(&conn)?;
-    let protocol = if layout >= 2 { protocol(&conn)? } else { None };
-    let jobs = if layout >= 1 {
-        conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))? as usize
-    } else {
-        0
+    if layout(&conn)? == 0 {
+        return Ok(None);
+    }
+    check_shared(&conn, path)?;
+    let jobs: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))?;
+    Ok(Some(jobs as usize))
+}
+
+/// Fails unless the queue at `path`, open as `conn`, is of this version's
+/// layout and protocol.
+fn check_shared(conn: &Connection, path: &Path) -> Result<()> {
+    let layout = layout(conn)?;
+    // Layout 1 had no table for it.
+    let protocol = if layout < 2 { 1 } else { protocol(conn)? };
+    let later = match (layout, protocol).cmp(&(LAYOUT, PROTOCOL)) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Greater => true,
+        Ordering::Less => false,
     };
-    Ok(Some(QueueFile {
-        layout,
-        protocol,
-        closed: closed(&conn)?,
-        jobs,
-    }))
+    Err(Error::OtherQueue {
+        path: path.to_owned(),
+        later,
+    })
 }
 
 /// The layout of the database (see [`SCHEMA`]), 0 if it has none yet.
@@ -1713,27 +1533,20 @@ fn layout(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
 
-/// The admission protocol of the queue, if it records one.
-fn protocol(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+fn protocol(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("SELECT version FROM protocol WHERE id = 1", [], |r| {
         r.get(0)
     })
-    .optional()
 }
 
 fn load_jobs(conn: &Connection) -> Result<Vec<Job>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT rowid, task, weight, state, dir, args, command, owner_pid, owner_start,
-                    child_pgid, child_start, enqueued_at, parked_at, started_at,
-                    capacity, measure_only, checkout, uses, adapt_cpu, stop_signal, granted,
-                    state_since, {}
-             FROM jobs ORDER BY rowid",
-        if layout(conn)? == LAYOUT {
-            "min_weight"
-        } else {
-            "NULL"
-        }
-    ))?;
+    let mut stmt = conn.prepare(
+        "SELECT job_id, task, weight, state, dir, args, command, owner_pid, owner_start,
+                child_pgid, child_start, enqueued_at, parked_at, started_at,
+                capacity, measure_only, checkout, uses, adapt_cpu, stop_signal, granted,
+                state_since, min_weight
+         FROM jobs ORDER BY job_id",
+    )?;
     let jobs = stmt
         .query_map([], job_from_row)?
         .collect::<rusqlite::Result<_>>()?;
@@ -1792,9 +1605,7 @@ fn from_unix_ms(ms: i64) -> SystemTime {
 }
 
 mod admission;
-mod other_queues;
 pub use admission::{Decision, explain};
-pub use other_queues::{OtherQueue, jobs_in_other_queues, other_queues};
 
 #[cfg(test)]
 mod tests;

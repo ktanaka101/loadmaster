@@ -61,11 +61,6 @@ fn check_scenario(path: &Path) -> Result<i32> {
         ),
         None => "no CPU busy outside the queue given\n".to_owned(),
     };
-    if value["protocol"] != serde_json::json!(2) {
-        out += "judged by the admission protocol of 0.15 and later: a job of 0.12 to 0.14 \
-                (without `min_weight`) may start with as few as one core if it adapts to CPU \
-                outside the queue, else only with its weight\n";
-    }
     let explained = queue::explain(&jobs, outside);
     for job in &jobs {
         let who = format!("#{} `{}`", job.id, job.task);
@@ -328,7 +323,7 @@ fn kept_out_while_waiting(repo: &RepoConfig, machine: &MachineConfig) -> Vec<Str
             stop_signal: libc::SIGTERM,
             granted: (state == JobState::Running).then_some(weight),
             state_since: None,
-            min_weight: Some(task.min_weight.unwrap_or(weight).min(weight)),
+            min_weight: task.min_weight.unwrap_or(weight).min(weight),
         }
     };
     // In u64: sums of u32 amounts cannot overflow it.

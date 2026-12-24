@@ -92,22 +92,13 @@ pub enum Error {
     QueueReadOnly { path: PathBuf },
 
     #[error(
-        "the queue {} has layout {layout} and admission protocol {}, which loadmaster {} does \
-         not know: a later loadmaster changed it; give every agent on this machine that version",
+        "the queue {} is that of {}, which loadmaster {} cannot share",
         path.display(),
-        protocol.map_or("none".to_owned(), |p| p.to_string()),
+        if *later { "a later loadmaster" } else { "loadmaster 0.14 or before" },
         env!("CARGO_PKG_VERSION")
     )]
-    QueueTooNew {
-        path: PathBuf,
-        layout: i64,
-        protocol: Option<i64>,
-    },
-    #[error(
-        "the queue is moving to the admission protocol of loadmaster 0.15 and later: {left} \
-         job(s) of loadmaster 0.12 to 0.14 have to finish first"
-    )]
-    QueueMoving { left: usize },
+    OtherQueue { path: PathBuf, later: bool },
+
     #[error("job #{0} disappeared from the queue")]
     JobVanished(JobId),
 
@@ -163,9 +154,14 @@ impl Error {
                  (`loadmaster doctor` checks them), then run the same command again",
                 dir.display()
             ),
-            Error::QueueTooNew { .. } => "upgrade loadmaster to the version that the other \
-                 agents on this machine use, then run the same command again"
+            Error::OtherQueue { later: true, .. } => "upgrade loadmaster to the version that the \
+                 other agents on this machine use, then run the same command again"
                 .to_owned(),
+            Error::OtherQueue { path, .. } => format!(
+                "once no loadmaster 0.14 or before runs on this machine, delete {}: the next run \
+                 makes a new one",
+                path.display()
+            ),
             Error::InvalidEnv { var, .. } => {
                 format!("fix or unset {var}, then run the same command again")
             }

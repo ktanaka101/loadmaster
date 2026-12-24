@@ -491,28 +491,8 @@ fn processes_opening_a_new_database_at_once_make_its_schema_once() {
     });
     let queue = Queue::open(&path).unwrap();
     assert_eq!(layout(&queue.conn).unwrap(), LAYOUT);
-    assert_eq!(protocol(&queue.conn).unwrap(), Some(PROTOCOL));
+    assert_eq!(protocol(&queue.conn).unwrap(), PROTOCOL);
     assert!(queue.snapshot().unwrap().jobs.is_empty());
-}
-
-/// A job row as 0.12 and 0.13 write it, which know nothing of `state_since`.
-fn insert_as_0_13(conn: &Connection, state: &str, owner: Option<ProcessId>, at: i64) {
-    conn.execute(
-        "INSERT INTO jobs (task, weight, state, dir, args, command, owner_pid, owner_start,
-             enqueued_at, parked_at, started_at, capacity, measure_only, checkout, uses,
-             adapt_cpu, stop_signal, granted)
-         VALUES ('t', 1, ?1, x'2f72', '[]', 't', ?2, ?3, 1, ?4, ?5, 8, 0, x'2f72', '[]', 0, 15,
-             ?6)",
-        params![
-            state,
-            owner.map(|o| o.pid),
-            owner.map(|o| o.start_time as i64),
-            (state == "parked").then_some(at),
-            (state == "running").then_some(at),
-            (state == "running").then_some(1),
-        ],
-    )
-    .unwrap();
 }
 
 #[test]
@@ -523,267 +503,109 @@ fn a_queue_file_is_inspected_without_being_made_or_changed() {
     assert!(!path.exists());
     // One a first run left before it set it up.
     drop(Connection::open(&path).unwrap());
-    let file = inspect(&path).unwrap().unwrap();
-    assert!(file.is_new() && !file.is_current() && !file.is_older());
+    assert_eq!(inspect(&path).unwrap(), None);
     assert_eq!(layout(&Connection::open(&path).unwrap()).unwrap(), 0);
-    // Set up, it is this version's.
     let queue = Queue::open(&path).unwrap();
     let _ticket = queue
         .enqueue(&request("test", 1, &[]), ProcessId::current().unwrap())
         .unwrap();
-    let file = inspect(&path).unwrap().unwrap();
-    assert!(file.is_current(), "{file:?}");
-    assert_eq!(file.jobs, 1);
+    assert_eq!(inspect(&path).unwrap(), Some(1));
 }
 
 #[test]
-fn looking_at_a_queue_of_0_12_to_0_14_leaves_it_to_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(QUEUE_DB_FILE);
-    let me = ProcessId::current().unwrap();
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch(SCHEMA).unwrap();
-    insert_as_0_13(&old, "running", Some(me), 1_000);
-    insert_as_0_13(&old, "running", None, 3_000);
-    insert_as_0_13(&old, "waiting", Some(me), 0);
-
-    // Shown, reaped and canceled as they are, by their own protocol.
-    let queue = Queue::open(&path).unwrap();
-    let snapshot = queue.snapshot().unwrap();
-    assert_eq!((snapshot.protocol, snapshot.moving), (1, None));
-    assert_eq!(snapshot.reaped.len(), 1);
-    assert!(matches!(queue.stop(3, false), Ok(Canceled::Requested(_))));
-    assert!(queue.holder(1).unwrap().is_some());
-    assert!(!closed(&queue.conn).unwrap());
-    // Opened again, now in 0.14's layout, it stays open too.
-    drop(Queue::open(&path).unwrap());
-    assert!(!closed(&queue.conn).unwrap());
-    // 0.12 to 0.14 go on getting in line.
-    insert_as_0_13(&old, "waiting", Some(me), 0);
-    assert_eq!(queue.snapshot().unwrap().jobs.len(), 3);
-
-    // Once empty it stays theirs, until a run of this version gets in line:
-    // then it moves at once.
-    old.execute("DELETE FROM jobs", []).unwrap();
-    queue.snapshot().unwrap();
-    assert_eq!(layout(&queue.conn).unwrap(), 2);
-    let ticket = queue.enqueue(&request("new", 1, &[]), me).unwrap();
-    assert_eq!(layout(&queue.conn).unwrap(), LAYOUT);
-    assert_eq!(ticket.id(), 5);
-}
-
-#[test]
-fn a_queue_of_0_12_to_0_14_moves_to_protocol_2_once_their_jobs_are_done() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(QUEUE_DB_FILE);
-    let me = ProcessId::current().unwrap();
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch(SCHEMA).unwrap();
-    insert_as_0_13(&old, "running", Some(me), 1_000);
-    insert_as_0_13(&old, "parked", None, 2_000);
-    insert_as_0_13(&old, "waiting", Some(me), 0);
-    insert_as_0_13(&old, "running", None, 3_000);
-    insert_as_0_13(&old, "waiting", Some(me), 0);
-    old.execute("DELETE FROM jobs WHERE id = 5", []).unwrap();
-
-    // Brought up to 0.14's layout, and left open to 0.12 to 0.14.
-    let queue = Queue::open(&path).unwrap();
-    assert_eq!(layout(&queue.conn).unwrap(), 2);
-    assert_eq!(protocol(&queue.conn).unwrap(), Some(1));
-    assert!(!closed(&queue.conn).unwrap());
-    let since: Vec<Option<SystemTime>> = load_jobs(&queue.conn)
-        .unwrap()
-        .iter()
-        .map(|job| job.state_since)
-        .collect();
-    // Running since it started, parked since it parked; when a waiting one
-    // (it may have resumed) or a handed-over one got there is not known.
-    assert_eq!(
-        since,
-        [
-            Some(from_unix_ms(1_000)),
-            Some(from_unix_ms(2_000)),
-            None,
-            None
-        ]
-    );
-    // Getting in line closes it, and nothing gets in meanwhile, whoever
-    // asks. It reaps first: the expired place and the job nobody holds are
-    // gone, two are left.
-    assert!(matches!(
-        queue.enqueue(&request("new", 1, &[]), me),
-        Err(Error::QueueMoving { left: 2 })
-    ));
-    assert!(closed(&queue.conn).unwrap());
-    // Refused, but what it reaped stays reaped.
-    let rows: i64 = old
-        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 2);
-    let refused = old
-        .execute(
-            "INSERT INTO jobs (task, weight, state, dir, args, command, enqueued_at, capacity,
-                 measure_only, checkout, uses, adapt_cpu, stop_signal)
-             VALUES ('t', 1, 'waiting', x'2f', '[]', 't', 1, 8, 0, x'2f', '[]', 0, 15)",
-            [],
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("moving to the admission protocol of loadmaster 0.15"),
-        "{refused}"
-    );
-    // The jobs there run their course, by their own loadmaster's rule.
-    old.execute(
-        "UPDATE jobs SET state = 'running', started_at = 4000, granted = 1 WHERE id = 3",
-        [],
-    )
-    .unwrap();
-    old.execute("DELETE FROM jobs", []).unwrap();
-    assert_eq!(layout(&queue.conn).unwrap(), 2);
-
-    // Empty: the next write moves it.
-    queue.snapshot().unwrap();
-    assert_eq!(layout(&queue.conn).unwrap(), LAYOUT);
-    assert_eq!(protocol(&queue.conn).unwrap(), Some(PROTOCOL));
-    assert!(!closed(&queue.conn).unwrap());
-    // Nothing that 0.12 to 0.14 do works on it any more.
-    // A connection opened before still knows the old names, until it runs a
-    // statement: then SQLite prepares it again, and it fails.
-    let gone = old
-        .query_row("SELECT id FROM jobs", [], |r| r.get::<_, i64>(0))
-        .unwrap_err()
-        .to_string();
-    assert!(gone.contains("no such column: id"), "{gone}");
-    let refused = old
-        .execute(
-            "INSERT INTO jobs (task, weight, state, dir, args, command, enqueued_at, capacity,
-                 measure_only, checkout, uses, adapt_cpu, stop_signal)
-             VALUES ('t', 1, 'waiting', x'2f', '[]', 't', 1, 8, 0, x'2f', '[]', 0, 15)",
-            [],
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("keeps the admission protocol of loadmaster 0.15"),
-        "{refused}"
-    );
-    drop(old);
-    // IDs go on from the highest ever given.
-    let next = queue.enqueue(&request("next", 1, &[]), me).unwrap();
-    assert_eq!(next.id(), 6);
-}
-
-#[test]
-fn a_new_queue_starts_at_protocol_2() {
+fn a_queue_of_another_layout_or_protocol_is_refused_and_left_alone() {
     let f = fixture();
-    assert_eq!(layout(&f.queue.conn).unwrap(), LAYOUT);
-    assert_eq!(protocol(&f.queue.conn).unwrap(), Some(PROTOCOL));
-    let ticket = f.queue.enqueue(&request("lint", 1, &[]), f.me).unwrap();
-    assert_eq!(ticket.id(), 1);
-}
-
-#[test]
-fn every_write_checks_the_queue_is_of_this_layout_and_protocol() {
-    let f = fixture();
-    let ticket = f.queue.enqueue(&request("lint", 1, &[]), f.me).unwrap();
-    // A later loadmaster moved the queue to another admission protocol.
-    f.queue
-        .conn
-        .execute("UPDATE protocol SET version = 3", [])
-        .unwrap();
-    assert!(matches!(
-        ticket.try_admit(),
-        Err(Error::QueueTooNew {
-            layout: LAYOUT,
-            protocol: Some(3),
-            ..
-        })
-    ));
-    assert!(matches!(f.queue.snapshot(), Err(Error::QueueTooNew { .. })));
-    assert!(matches!(
-        f.queue.enqueue(&request("lint", 1, &[]), f.me),
-        Err(Error::QueueTooNew { .. })
-    ));
-    // Or to another layout: it cannot even be opened.
-    f.queue
-        .conn
-        .execute_batch("UPDATE protocol SET version = 2; PRAGMA user_version = 4;")
-        .unwrap();
     let path = f._dir.path().join(QUEUE_DB_FILE);
-    assert!(matches!(
-        Queue::open(&path),
-        Err(Error::QueueTooNew { layout: 4, .. })
-    ));
-    f.queue
-        .conn
-        .execute_batch(&format!("PRAGMA user_version = {LAYOUT};"))
-        .unwrap();
-    drop(ticket);
+    let ticket = f.queue.enqueue(&request("lint", 1, &[]), f.me).unwrap();
+    for (made_later, change, back) in [
+        (
+            true,
+            "UPDATE protocol SET version = 3",
+            "UPDATE protocol SET version = 2",
+        ),
+        (true, "PRAGMA user_version = 4", "PRAGMA user_version = 3"),
+        // Layout 1 had no table for the protocol.
+        (
+            false,
+            "ALTER TABLE protocol RENAME TO p; PRAGMA user_version = 1",
+            "ALTER TABLE p RENAME TO protocol; PRAGMA user_version = 3",
+        ),
+    ] {
+        let refused = |result: Result<()>| match result {
+            Err(Error::OtherQueue { later, .. }) => assert_eq!(later, made_later, "{change}"),
+            other => panic!("{change}: {other:?}"),
+        };
+        f.queue.conn.execute_batch(change).unwrap();
+        // Also by a process that had it open before.
+        refused(ticket.try_admit().map(drop));
+        let queue = Queue::open(&path).unwrap();
+        refused(queue.snapshot().map(drop));
+        refused(queue.enqueue(&request("lint", 1, &[]), f.me).map(drop));
+        refused(inspect(&path).map(drop));
+        f.queue.conn.execute_batch(back).unwrap();
+        assert_eq!(f.queue.snapshot().unwrap().jobs.len(), 1);
+    }
 }
 
+/// The statements of 0.15 to 0.17, whose processes share the queue: a change
+/// that breaks one of them needs another [`LAYOUT`] or [`PROTOCOL`].
 #[test]
-fn the_database_records_when_a_job_entered_its_state_whoever_writes_it() {
+fn versions_since_0_15_share_the_queue() {
     let f = fixture();
-    let since = |id: JobId| {
-        load_jobs(&f.queue.conn)
-            .unwrap()
-            .into_iter()
-            .find(|job| job.id == id)
-            .unwrap()
-            .state_since
-            .unwrap()
+    let other = Connection::open(f._dir.path().join(QUEUE_DB_FILE)).unwrap();
+    let job = || f.queue.snapshot().unwrap().jobs.remove(0);
+    let mut since = UNIX_EPOCH;
+    // The database keeps when a job entered its state, whoever changes it.
+    let mut entered_a_state = || {
+        let now = job().state_since.unwrap();
+        assert!(now > since, "{now:?} after {since:?}");
+        since = now;
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let later = |before: SystemTime, id: JobId| {
-        let after = since(id);
-        assert!(after > before, "{after:?} after {before:?}");
-        after
-    };
-    let pause = || std::thread::sleep(Duration::from_millis(5));
-    let mut ticket = f.queue.enqueue(&request("lint", 1, &[]), f.me).unwrap();
-    let id = ticket.id();
-    let enqueued = since(id);
-    pause();
-    ticket.park().unwrap();
-    let parked = later(enqueued, id);
-    pause();
-    // As 0.13 resumes a place, starts the job and hands it over.
-    f.queue
-        .conn
+    other
         .execute(
-            "UPDATE jobs SET state = 'waiting', owner_pid = ?2, owner_start = ?3, parked_at = NULL
-             WHERE rowid = ?1",
-            params![id, f.me.pid, f.me.start_time as i64],
+            "INSERT INTO jobs (task, weight, state, dir, args, command,
+                               owner_pid, owner_start, enqueued_at,
+                               capacity, measure_only, checkout, uses, adapt_cpu,
+                               stop_signal, min_weight)
+             VALUES ('t', 4, 'waiting', x'2f72', '[\"a\"]', 't a', ?1, ?2, 1000, 8, 0, x'2f72',
+                     '[{\"name\":\"db\",\"amount\":1,\"capacity\":2}]', 0, 15, 2)",
+            params![f.me.pid, f.me.start_time as i64],
         )
         .unwrap();
-    let resumed = later(parked, id);
-    pause();
-    f.queue
-        .conn
+    entered_a_state();
+    let waiting = job();
+    assert_eq!((waiting.id, waiting.weight, waiting.min_weight), (1, 4, 2));
+    assert_eq!(waiting.uses, [capped_db(1)]);
+    assert_eq!(waiting.owner, Some(f.me));
+
+    let mine = f.queue.enqueue(&request("mine", 1, &[]), f.me).unwrap();
+    assert_eq!(mine.id(), 2);
+    assert_eq!(mine.try_admit().unwrap(), Admission::Admitted);
+    assert_eq!(job().granted, Some(4), "one poll starts both");
+    entered_a_state();
+
+    other
+        .execute("INSERT INTO cancel_requests (job, kill) VALUES (2, 0)", [])
+        .unwrap();
+    assert_eq!(mine.cancel_requested().unwrap(), Some(false));
+
+    other
         .execute(
-            "UPDATE jobs SET state = 'running', started_at = 1, granted = 1 WHERE rowid = ?1",
-            [id],
+            "UPDATE jobs SET child_pgid = ?1, child_start = ?2, owner_pid = NULL,
+                             owner_start = NULL
+             WHERE rowid = 1",
+            params![f.me.pid, f.me.start_time as i64],
         )
         .unwrap();
-    let started = later(resumed, id);
-    pause();
-    // Recording its task's group is no change of state.
-    f.queue
-        .conn
-        .execute("UPDATE jobs SET child_pgid = 1 WHERE rowid = ?1", [id])
+    entered_a_state();
+    assert!(job().is_orphaned());
+    other
+        .execute("DELETE FROM jobs WHERE rowid = 1", [])
         .unwrap();
-    assert_eq!(since(id), started);
-    f.queue
-        .conn
-        .execute(
-            "UPDATE jobs SET owner_pid = NULL, owner_start = NULL WHERE rowid = ?1",
-            [id],
-        )
-        .unwrap();
-    later(started, id);
+    assert_eq!(job().id, 2);
 }
 
-/// Whether a stop has been asked for job `id` that nobody has done yet.
 fn cancel_pending(queue: &Queue, id: JobId) -> bool {
     queue
         .conn
@@ -919,8 +741,7 @@ fn job(id: JobId, state: JobState, weight: u32, uses: Vec<Use>, checkout: &str) 
         stop_signal: libc::SIGTERM,
         granted: (state == JobState::Running).then_some(weight),
         state_since: None,
-        // As 0.15 records a job without a `min_weight`: it starts with its weight.
-        min_weight: Some(weight),
+        min_weight: weight,
     }
 }
 
@@ -1103,7 +924,7 @@ fn a_job_that_may_start_now_counts_as_running_for_the_jobs_behind() {
 /// `job` that may start with as few as `least` cores.
 fn least(job: Job, least: u32) -> Job {
     Job {
-        min_weight: Some(least),
+        min_weight: least,
         ..job
     }
 }
@@ -1151,7 +972,7 @@ fn beside_a_start_with_fewer_cores_is_room_for_more() {
     ];
     assert!(!admitted(&jobs, 4));
     let mut fixed = jobs.clone();
-    fixed[2].min_weight = Some(4);
+    fixed[2].min_weight = 4;
     assert!(admitted(&fixed, 4));
 }
 
@@ -1371,7 +1192,7 @@ fn the_most_beside_a_start_is_over_the_sets_that_fit_on_every_dimension() {
     // With 3 cores it would not fit beside job 3 and job 2.
     let mut bigger = jobs.clone();
     bigger[4].weight = 3;
-    bigger[4].min_weight = Some(3);
+    bigger[4].min_weight = 3;
     assert!(!admitted(&bigger, 5));
 }
 
@@ -1494,7 +1315,7 @@ fn simulate_with(
         for (i, a) in arrivals.iter().enumerate().filter(|(_, a)| a.at == t) {
             let weight = a.weight.min(a.capacity);
             jobs.push(Job {
-                min_weight: Some(a.least.unwrap_or(weight).min(weight)),
+                min_weight: a.least.unwrap_or(weight).min(weight),
                 ..sized(
                     job(i as JobId + 1, Waiting, weight, a.uses.clone(), a.checkout),
                     a.capacity,
@@ -1867,87 +1688,6 @@ fn a_measurement_taken_earlier_does_not_replace_a_later_one() {
     f.queue.outside(&jobs).unwrap();
     let kept = read_cpu(&f.queue.conn).unwrap().unwrap();
     assert!(kept.at > SystemTime::now(), "the later one stands");
-}
-
-#[test]
-fn jobs_of_other_layouts_are_found_by_the_columns_every_layout_keeps() {
-    let dir = tempfile::tempdir().unwrap();
-    let me = ProcessId::current().unwrap();
-    let gone = ProcessId {
-        start_time: me.start_time + 1,
-        ..me
-    };
-    // Another layout, with only the columns every layout keeps and one more.
-    let other = Connection::open(dir.path().join("queue-v2.db")).unwrap();
-    other
-        .execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE jobs (id INTEGER PRIMARY KEY, task TEXT, state TEXT,
-                 owner_pid INTEGER, owner_start INTEGER, child_pgid INTEGER,
-                 child_start INTEGER, extra TEXT)",
-        )
-        .unwrap();
-    let insert = |task: &str, state: &str, owner: Option<ProcessId>, child: Option<ProcessId>| {
-        other
-            .execute(
-                "INSERT INTO jobs (task, state, owner_pid, owner_start, child_pgid, child_start)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    task,
-                    state,
-                    owner.map(|o| o.pid),
-                    owner.map(|o| o.start_time as i64),
-                    child.map(|c| c.pid),
-                    child.map(|c| c.start_time as i64),
-                ],
-            )
-            .unwrap();
-    };
-    insert("e2e", "running", Some(me), None);
-    insert("lost", "running", Some(gone), None);
-    insert("orphaned", "running", None, Some(me));
-    insert("waits", "waiting", Some(me), None);
-    insert("left", "waiting", Some(gone), None);
-    insert("kept", "parked", None, None);
-    insert("e2e", "running", Some(me), None);
-    drop(other);
-    // Not readable: it may hold jobs. Not another layout's queue: nothing is
-    // said of them.
-    std::fs::write(dir.path().join("queue-v9.db"), "not a database").unwrap();
-    std::fs::write(dir.path().join("queue-vx.db"), "").unwrap();
-    std::fs::write(dir.path().join("history.jsonl"), "").unwrap();
-    // This layout's own queue is not another.
-    let own = Queue::open(&dir.path().join(QUEUE_DB_FILE)).unwrap();
-    let running = own.enqueue(&request("own", 1, &[]), me).unwrap();
-    running.admit_now().unwrap();
-
-    let tasks = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
-    assert_eq!(
-        jobs_in_other_queues(dir.path()),
-        [
-            OtherQueue {
-                file: "queue-v2.db".to_owned(),
-                jobs: Some(other_queues::OtherJobs {
-                    running: tasks(&["e2e", "orphaned", "e2e"]),
-                    waiting: tasks(&["waits"]),
-                    parked: tasks(&["kept"]),
-                }),
-            },
-            OtherQueue {
-                file: "queue-v9.db".to_owned(),
-                jobs: None,
-            },
-        ]
-    );
-    // Read as another loadmaster would, nothing is left beside it.
-    let mut files: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("queue-v2"))
-        .collect();
-    files.sort();
-    assert_eq!(files, ["queue-v2.db"]);
-    drop(running);
 }
 
 #[test]
