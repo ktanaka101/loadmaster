@@ -12,7 +12,7 @@ use crate::config::{self, MachineConfig, RepoConfig, Task};
 use crate::error::{Error, Result};
 use crate::json;
 use crate::queue::{self, Admission, Job, JobId, JobState};
-use crate::words::{join_and, print, who};
+use crate::words::{count, join_and, print, who};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -48,9 +48,7 @@ fn check_scenario(path: &Path) -> Result<i32> {
     };
     let invalid =
         |message: String| Error::Usage(format!("{} is not a scenario: {message}", path.display()));
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
-    let (jobs, outside) = json::scenario(&value).map_err(invalid)?;
+    let (jobs, outside) = json::scenario(&text).map_err(invalid)?;
     let mut out = match outside {
         Some(o) => format!(
             "CPU busy beyond what running jobs got: {} of {} cores\n",
@@ -61,7 +59,7 @@ fn check_scenario(path: &Path) -> Result<i32> {
     let explained = queue::explain(&jobs, outside);
     for job in &jobs {
         let who = who(job.id, &job.task);
-        let cores = |n: u32| format!("{n} core{}", if n == 1 { "" } else { "s" });
+        let cores = |n: u32| count(n, "core");
         out += &match (job.state, explained.get(&job.id)) {
             (JobState::Running, _) => format!("{who} holds {}\n", cores(job.cores())),
             // It starts at once, whatever the line and the capacity.

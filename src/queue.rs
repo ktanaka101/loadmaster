@@ -35,7 +35,7 @@ use crate::words::say;
 
 pub use admission::{Admission, decide, explain, starting};
 pub use outside::Outside;
-pub use wait::Wait;
+pub use wait::{Shortage, Wait};
 
 /// In the order the jobs got in line.
 pub type JobId = i64;

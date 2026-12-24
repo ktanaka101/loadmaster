@@ -6,7 +6,7 @@ use std::fmt;
 use serde::Serialize;
 
 use super::{Job, JobId};
-use crate::words::{join_and, join_few, who};
+use crate::words::{count, join_and, join_few, who};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
@@ -123,8 +123,7 @@ impl fmt::Display for Wait {
 impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (&self.resource, self.amount) {
-            (None, 1) => write!(f, "1 core")?,
-            (None, n) => write!(f, "{n} cores")?,
+            (None, n) => f.write_str(&count(n, "core"))?,
             (Some(name), 1) => write!(f, "`{name}`")?,
             (Some(name), n) => write!(f, "{n} of `{name}`")?,
         }

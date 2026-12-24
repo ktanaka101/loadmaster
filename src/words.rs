@@ -1,6 +1,7 @@
 //! What loadmaster says: lines on stderr, and the words its commands share.
 
 use std::env;
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -86,9 +87,14 @@ pub fn join_few(parts: impl IntoIterator<Item = String>) -> String {
 pub fn format_ahead(ahead: usize) -> String {
     match ahead {
         0 => "next in line".to_owned(),
-        1 => "1 job ahead".to_owned(),
-        n => format!("{n} jobs ahead"),
+        n => format!("{} ahead", count(n, "job")),
     }
+}
+
+/// "1 core", "3 cores".
+pub fn count(n: impl Display + PartialEq + From<u8>, what: &str) -> String {
+    let s = if n == 1.into() { "" } else { "s" };
+    format!("{n} {what}{s}")
 }
 
 /// As one could type it in a shell.

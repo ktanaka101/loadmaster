@@ -1,447 +1,321 @@
 //! `loadmaster status`.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::path::Path;
 
 use crate::config::{self, MachineConfig, RepoConfig};
+use crate::cpu;
 use crate::error::Result;
 use crate::history::{self, CheckResult, Record};
-use crate::json;
+use crate::json::{Cpu, Ended, FORMAT, JobStatus, Resource, State, Status};
 use crate::process::describe_group;
-use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL};
+use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL, PROTOCOL, Snapshot};
 use crate::time::{self, format_ms, format_since};
 use crate::usual::Usual;
-use crate::words::{format_ahead, print, tilde};
+use crate::words::{count, format_ahead, print, tilde};
 
 #[derive(clap::Args)]
 pub struct Args {
     /// List every job, not only this checkout's and the jobs in their way
     #[arg(long)]
     all: bool,
-    /// Print it as JSON, in the documented format, for tools; it lists every job
+    /// Print it as JSON, for tools; it lists every job. Later versions may add
+    /// fields; any other change comes with another `format`
     #[arg(long)]
     json: bool,
 }
 
+/// A check that ended earlier is for `loadmaster report`.
+const LATELY: u64 = 30 * 60_000;
+const MOST_ENDED: usize = 5;
+
 pub fn run(args: Args) -> Result<i32> {
-    let machine = MachineConfig::load()?;
-    let (state_dir, queue) = queue::open()?;
-    let snapshot = queue.snapshot()?;
-    // Each job adapts as the machine config it got in line with said.
-    let adapting = machine.adapt_to_outside_cpu && !machine.measure_only;
-    let outside = if adapting {
-        queue.outside(&snapshot.jobs)?
-    } else {
-        queue.outside_for(&snapshot.jobs)?
-    };
-    let explained = queue::explain(&snapshot.jobs, outside);
-    // The checkout this is run from, if any: its jobs are marked, and what
-    // became of its latest checks is told.
-    let here = env::current_dir()
-        .ok()
-        .and_then(|cwd| RepoConfig::find(&cwd))
-        .map(|config| config::checkout(&config));
-    let checks = history::checks(history::read_recent(&state_dir));
-    let usual = Usual::of(&checks);
-    let recent = here.as_deref().map_or_else(Vec::new, |here| {
-        recent_checks(&checks, here, &snapshot.jobs)
-    });
+    let config = RepoConfig::find(&config::current_dir()?);
+    let here = config.map(|config| config::checkout(&config));
+    let status = Status::seen_from(here.as_deref())?;
     if args.json {
-        let value = json::status(&json::Status {
-            machine: &machine,
-            snapshot: &snapshot,
-            outside,
-            resources: &resources_in_use(&snapshot.jobs, &machine),
-            explained: &explained,
-            here: here.as_deref(),
-            usual: &usual,
-            recent: &recent,
-        });
+        let value = serde_json::to_value(status).expect("its keys are strings");
         print(&format!("{value:#}\n"));
-        return Ok(0);
-    }
-    let mut out = format!(
-        "capacity {} ({}): {} in use\n",
-        machine.capacity,
-        machine.capacity_source,
-        queue::cores_in_use(&snapshot.jobs),
-    );
-    for (name, used, capacity) in resources_in_use(&snapshot.jobs, &machine) {
-        out += &match capacity {
-            Some(capacity) => format!("`{name}`: {used} of {capacity} in use\n"),
-            None => format!("`{name}`: {used} in use (no machine-wide limit)\n"),
-        };
-    }
-    out += &load_line();
-    if let Some(outside) = outside.filter(|_| adapting) {
-        out += &format!(
-            "CPU busy beyond what running jobs got: {:.1} of {} cores",
-            outside.busy, outside.cores
-        );
-        let limit = outside.cpu_limit(machine.capacity);
-        if limit < machine.capacity {
-            out += &format!(
-                ", so jobs start with at most {limit} cores, or the least they may start with \
-                 if that is more (their min_weight, else their weight)"
-            );
-        }
-        // The measurement cannot tell a job that uses more than it got from
-        // load outside the queue; the history can, per task.
-        if snapshot
-            .jobs
-            .iter()
-            .any(|job| job.state == JobState::Running)
-        {
-            out += " (load outside the queue, or jobs using more than they got: see CORES in \
-                    `loadmaster report`)";
-        }
-        out += "\n";
-    }
-    if machine.measure_only {
-        out += "measure-only: jobs start at once and are only recorded (see `loadmaster report`)\n";
-    }
-    if !snapshot.reaped.is_empty() {
-        out += &format!(
-            "reclaimed {} job(s) whose processes were gone\n",
-            snapshot.reaped.len()
-        );
-    }
-    // In a checkout, its jobs and the jobs ahead of them or in their way,
-    // unless every job is asked for: what an agent asks of `status` is what its own checks wait
-    // for, and behind whom.
-    let shown = here
-        .as_deref()
-        .filter(|_| !args.all)
-        .map(|here| in_their_way(&snapshot.jobs, &explained, here));
-    let (listed, rest): (Vec<&Job>, Vec<&Job>) = snapshot
-        .jobs
-        .iter()
-        .partition(|job| shown.as_ref().is_none_or(|ids| ids.contains(&job.id)));
-    let lines = job_lines(
-        &listed,
-        &explained,
-        here.as_deref(),
-        &usual,
-        shown.is_some(),
-    );
-    if snapshot.jobs.is_empty() {
-        out += "no jobs\n";
-    } else if shown.is_none() {
-        out += "\njobs, in line order:\n";
-        out += &lines;
-    } else if listed.is_empty() {
-        out += &format!(
-            "\nno jobs of this checkout; {} of other checkouts ({}): `loadmaster status --all` \
-             lists them\n",
-            count_jobs(rest.len()),
-            states(&rest)
-        );
     } else {
-        out += "\njobs of this checkout, in line order, with the jobs ahead of them or in \
-                their way:\n";
-        out += &lines;
-        if !rest.is_empty() {
-            // A job behind never delays one ahead, and every job ahead of a
-            // waiting one, or that its wait names, is listed: the rest keep
-            // none of this checkout's jobs waiting.
-            let (s, keep) = if rest.len() == 1 {
-                ("", "keeps")
-            } else {
-                ("s", "keep")
-            };
-            out += &format!(
-                "{} more job{s}, of other checkouts, {keep} none of these waiting ({}): \
-                 `loadmaster status --all` lists every job\n",
-                rest.len(),
-                states(&rest)
-            );
-        }
+        print(&status.lines(args.all || here.is_none()));
     }
-    out += &recent_lines(&recent);
-    print(&out);
     Ok(0)
 }
 
-/// The machine's load, which also counts work outside the queue.
-fn load_line() -> String {
-    let Some(load) = crate::cpu::load_average() else {
-        return String::new();
-    };
-    let Some(cores) = crate::cpu::cores() else {
-        return format!("load average {load:.1} over the last minute\n");
-    };
-    let mut line = format!("load average {load:.1} over the last minute, on {cores} cores");
-    if load > f64::from(cores) {
-        line += ": more than the cores, often from work outside the queue or tasks that \
-                 use more cores than their weight (see `loadmaster report`); on Linux, \
-                 processes waiting for disks count too";
+impl Status {
+    fn seen_from(here: Option<&Path>) -> Result<Status> {
+        let machine = MachineConfig::load()?;
+        let (state_dir, queue) = queue::open()?;
+        let Snapshot { jobs, reaped } = queue.snapshot()?;
+        // A job adapts as the machine config said when it got in line.
+        let outside = if machine.adapt_to_outside_cpu && !machine.measure_only {
+            queue.outside(&jobs)?
+        } else {
+            queue.outside_for(&jobs)?
+        };
+        let mut admissions = queue::explain(&jobs, outside);
+        let checks = history::checks(history::read_recent(&state_dir));
+        let usual = Usual::of(&checks);
+        Ok(Status {
+            format: FORMAT,
+            protocol: PROTOCOL,
+            moving: (),
+            other_queues: [],
+            capacity: machine.capacity,
+            capacity_source: machine.capacity_source.to_string(),
+            measure_only: machine.measure_only,
+            cores_in_use: queue::cores_in_use(&jobs),
+            cpu: outside.map(|outside| Cpu::of(outside, machine.capacity)),
+            load_average: cpu::load_average(),
+            resources: resources(&jobs, &machine),
+            reclaimed: reaped.len(),
+            recent: here.map_or_else(Vec::new, |here| ended_lately(&checks, here, &jobs)),
+            jobs: jobs
+                .iter()
+                .map(|job| JobStatus {
+                    same_checkout: here == Some(&job.checkout),
+                    wait: admissions.remove(&job.id),
+                    usual_run: usual.run_time(job),
+                    ..job.into()
+                })
+                .collect(),
+        })
     }
-    line + "\n"
-}
 
-/// Each machine-wide resource that any job uses: how much running jobs use,
-/// and the machine config's capacity, else the one jobs recorded.
-fn resources_in_use<'j>(
-    jobs: &'j [Job],
-    machine: &MachineConfig,
-) -> Vec<(&'j str, u64, Option<u32>)> {
-    let mut resources: BTreeMap<&str, (u64, Option<u32>)> = BTreeMap::new();
-    for job in jobs {
-        for u in &job.uses {
-            let entry = resources
-                .entry(&u.name)
-                .or_insert((0, machine.resources.get(&u.name).copied()));
-            entry.1 = entry.1.or(u.capacity);
-            if job.state == JobState::Running {
-                entry.0 += u64::from(u.capacity.map_or(u.amount, |c| u.amount.min(c)));
-            }
+    fn lines(&self, all: bool) -> String {
+        let mut out = format!(
+            "capacity {} ({}): {} in use\n",
+            self.capacity, self.capacity_source, self.cores_in_use
+        );
+        for resource in &self.resources {
+            let (name, in_use) = (&resource.name, resource.in_use);
+            out += &match resource.capacity {
+                Some(capacity) => format!("`{name}`: {in_use} of {capacity} in use\n"),
+                None => format!("`{name}`: {in_use} in use (no machine-wide limit)\n"),
+            };
         }
-    }
-    resources
-        .into_iter()
-        .map(|(name, (used, capacity))| (name, used, capacity))
-        .collect()
-}
-
-/// A job's state as `status` shows it, and since when it has been in it: a
-/// running job whose loadmaster is gone is orphaned while its task's command
-/// runs, and lingering once that exited and processes it left in its group
-/// hold the slot.
-pub fn shown_state(job: &Job) -> (&'static str, Option<u64>) {
-    match job.state {
-        JobState::Running if job.is_orphaned() => {
-            // Handed over to its task's group, it got there then; when a
-            // loadmaster that died left it so, nobody saw.
-            let since = job.state_since.filter(|_| job.owner.is_none());
-            match job.child {
-                Some(group) if group.leader_exited() => ("lingering", since),
-                _ => ("orphaned", since),
-            }
-        }
-        JobState::Running => ("running", job.state_since),
-        JobState::Waiting => ("waiting", job.state_since),
-        JobState::Parked => ("parked", job.state_since),
-    }
-}
-
-/// The jobs of the checkout `here`, and for each of them that waits, the
-/// jobs its line refers to: those ahead of it that have not started, and
-/// those its wait names (what holds what it waits for, the job ahead it would
-/// not fit beside, the jobs whose records set its limits).
-fn in_their_way(
-    jobs: &[Job],
-    explained: &BTreeMap<JobId, Admission>,
-    here: &Path,
-) -> BTreeSet<JobId> {
-    let mut ids = BTreeSet::new();
-    for (at, job) in jobs.iter().enumerate() {
-        if job.checkout != here {
-            continue;
-        }
-        ids.insert(job.id);
-        if job.state != JobState::Waiting || job.measure_only {
-            continue;
-        }
-        if let Some(Admission::Waiting(wait)) = explained.get(&job.id) {
-            ids.extend(
-                jobs[..at]
-                    .iter()
-                    .filter(|ahead| ahead.state != JobState::Running)
-                    .map(|ahead| ahead.id),
+        if let Some(cpu) = &self.cpu {
+            out += &format!(
+                "CPU busy beyond what running jobs got: {:.1} of {} cores",
+                cpu.busy_beyond_running_jobs, cpu.cores
             );
-            ids.extend(wait.jobs());
+            if cpu.start_limit < self.capacity {
+                out += &format!(
+                    ", so jobs start with at most {}, or with their min_weight (without one, \
+                     their weight) if that is more",
+                    count(cpu.start_limit, "core")
+                );
+            }
+            out += "\n";
         }
+        if self.measure_only {
+            out += "measure-only: jobs start at once and are only recorded (see `loadmaster \
+                    report`)\n";
+        }
+        if self.reclaimed > 0 {
+            out += &format!(
+                "reclaimed {} whose processes were gone\n",
+                count(self.reclaimed, "job")
+            );
+        }
+        out += &if self.jobs.is_empty() {
+            "no jobs\n".to_owned()
+        } else if all {
+            let jobs = self.jobs.iter().map(|job| job.line(true));
+            format!("\njobs, in line order:\n{}", jobs.collect::<String>())
+        } else {
+            self.lines_here()
+        };
+        if !self.recent.is_empty() {
+            out += "\nended lately, from this checkout:\n";
+            out.extend(self.recent.iter().map(Ended::line));
+        }
+        out
     }
-    ids
+
+    fn lines_here(&self) -> String {
+        let concerns_us = self.concerning_this_checkout();
+        let (shown, rest): (Vec<&JobStatus>, Vec<&JobStatus>) = self
+            .jobs
+            .iter()
+            .partition(|job| concerns_us.contains(&job.judged.id));
+        let others = format!(
+            "{} of other checkouts ({})",
+            count(rest.len(), "job"),
+            count_by_state(&rest)
+        );
+        if shown.is_empty() {
+            return format!(
+                "\nno jobs of this checkout; {others}: `loadmaster status --all` lists them\n"
+            );
+        }
+        let mut out = "\njobs of this checkout, in line order, with the jobs ahead of them or in \
+                       their way:\n"
+            .to_owned();
+        out.extend(shown.iter().map(|job| job.line(job.same_checkout)));
+        if !rest.is_empty() {
+            out += &format!(
+                "not listed: {others} that none of these waits for; `loadmaster status --all` \
+                 lists every job\n"
+            );
+        }
+        out
+    }
+
+    /// Its jobs, and for each that waits, the jobs ahead that have not started
+    /// and those that it waits for.
+    fn concerning_this_checkout(&self) -> BTreeSet<JobId> {
+        let mut ids = BTreeSet::new();
+        for (at, job) in self.jobs.iter().enumerate() {
+            if !job.same_checkout {
+                continue;
+            }
+            ids.insert(job.judged.id);
+            if let (State::Waiting, Some(Admission::Waiting(wait))) = (job.judged.state, &job.wait)
+            {
+                let ahead = self.jobs[..at].iter().filter(|job| job.wait.is_some());
+                ids.extend(ahead.map(|job| job.judged.id));
+                ids.extend(wait.jobs());
+            }
+        }
+        ids
+    }
 }
 
-/// "1 job", "3 jobs".
-fn count_jobs(n: usize) -> String {
-    format!("{n} job{}", if n == 1 { "" } else { "s" })
-}
-
-/// How many of `jobs` are in each state: "1 running, 2 waiting".
-fn states(jobs: &[&Job]) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
+/// How much of each resource that a job uses the running ones take.
+fn resources(jobs: &[Job], machine: &MachineConfig) -> Vec<Resource> {
+    let mut resources: BTreeMap<&str, Resource> = BTreeMap::new();
     for job in jobs {
-        let (state, _) = shown_state(job);
-        match counts.iter_mut().find(|(s, _)| *s == state) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((state, 1)),
+        for used in &job.uses {
+            let resource = resources.entry(&used.name).or_insert_with(|| Resource {
+                name: used.name.clone(),
+                in_use: 0,
+                capacity: machine.resources.get(&used.name).copied(),
+            });
+            resource.capacity = resource.capacity.or(used.capacity);
+            if job.state == JobState::Running {
+                resource.in_use += u64::from(used.amount.min(used.capacity.unwrap_or(u32::MAX)));
+            }
         }
     }
-    let order = ["running", "orphaned", "lingering", "waiting", "parked"];
-    counts.sort_by_key(|(state, _)| order.iter().position(|s| s == state));
-    counts
-        .iter()
-        .map(|(state, n)| format!("{n} {state}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    resources.into_values().collect()
 }
 
-/// One line per job, in line order: its state, task, what it holds or may
-/// start with, for how long (and how long it usually runs), where from, and
-/// what an agent needs to know of it: why it waits, until when a parked
-/// place is kept, what holds the slot of one whose loadmaster is gone. With
-/// `only_here_why`, that is said only of the jobs of the checkout `here`:
-/// the others are listed for being in their way.
-fn job_lines(
-    jobs: &[&Job],
-    explained: &BTreeMap<JobId, Admission>,
-    here: Option<&Path>,
-    usual: &Usual,
-    only_here_why: bool,
-) -> String {
-    let mut out = String::new();
-    for &job in jobs {
-        let (state, at) = shown_state(job);
-        let mut line = format!("#{} {state} `{}`", job.id, job.task);
-        line += &match job.granted.filter(|_| job.state == JobState::Running) {
-            Some(granted) if granted < job.weight => {
-                format!(" with {granted} of its {} cores", job.weight)
+/// For an agent that did not see its run end, as when its tool timed out.
+fn ended_lately(checks: &[Record], here: &Path, jobs: &[Job]) -> Vec<Ended> {
+    let here = here.to_string_lossy();
+    // One that gave up may be parked, and an ID can come back in a queue made
+    // anew.
+    let is_in_line = |check: &Record| {
+        let job = (check.job, check.queued_at);
+        jobs.iter().any(|j| (j.id, j.enqueued_at) == job)
+    };
+    let mut ended: Vec<Ended> = checks
+        .iter()
+        .filter(|check| check.checkout == here && !is_in_line(check))
+        .map(Ended::from)
+        .filter(|check| check.ended_at_ms + LATELY >= time::now())
+        .collect();
+    ended.sort_by_key(|check| Reverse(check.ended_at_ms));
+    ended.truncate(MOST_ENDED);
+    ended
+}
+
+/// "1 running, 2 waiting".
+fn count_by_state(jobs: &[&JobStatus]) -> String {
+    let mut counts: BTreeMap<State, usize> = BTreeMap::new();
+    for job in jobs {
+        *counts.entry(job.judged.state).or_default() += 1;
+    }
+    let counts = counts.iter().map(|(state, n)| format!("{n} {state}"));
+    counts.collect::<Vec<_>>().join(", ")
+}
+
+impl JobStatus {
+    fn line(&self, says_why: bool) -> String {
+        let job = &self.judged;
+        let least = job.min_weight.unwrap_or(job.weight);
+        let mut line = format!("#{} {} `{}`", job.id, job.state, job.task);
+        line += &match job.cores {
+            Some(cores) if cores < job.weight => {
+                format!(" with {cores} of its {} cores", job.weight)
             }
-            Some(granted) => format!(" with {granted} core{}", plural(granted)),
-            None if job.least() < job.weight => {
-                format!(" (weight {}, from {})", job.weight, job.least())
-            }
+            Some(cores) => format!(" with {}", count(cores, "core")),
+            None if least < job.weight => format!(" (weight {}, from {least})", job.weight),
             None => format!(" (weight {})", job.weight),
         };
         if !job.uses.is_empty() {
-            let uses: Vec<String> = job
-                .uses
-                .iter()
-                .map(|u| match u.amount {
-                    1 => format!("`{}`", u.name),
-                    n => format!("{n} of `{}`", u.name),
-                })
-                .collect();
-            line += &format!(", using {}", uses.join(" and "));
+            let uses = job.uses.iter().map(|(name, used)| match used.amount {
+                1 => format!("`{name}`"),
+                n => format!("{n} of `{name}`"),
+            });
+            line += &format!(", using {}", uses.collect::<Vec<_>>().join(" and "));
         }
-        if let Some(at) = at {
-            line += &format!(", for {}", format_since(at));
+        if let Some(since) = self.state_since_ms {
+            line += &format!(", for {}", format_since(since));
         }
-        if job.state == JobState::Running
-            && let Some(usual) = usual.run_time(job)
-        {
+        if let Some(usual) = self.usual_run.filter(|_| job.cores.is_some()) {
             line += &format!(" (usually {})", format_ms(usual.median_ms));
         }
-        let ours = here == Some(job.checkout.as_path());
-        line += &match (ours, job.dir == job.checkout) {
+        line += &match (self.same_checkout, self.dir == job.checkout) {
             (true, true) => ", from this checkout".to_owned(),
-            (true, false) => format!(", from {} (this checkout)", tilde(&job.dir)),
-            (false, _) => format!(", from {}", tilde(&job.dir)),
+            (true, false) => format!(", from {} (this checkout)", tilde(self.dir.as_ref())),
+            (false, _) => format!(", from {}", tilde(self.dir.as_ref())),
         };
-        if only_here_why && !ours {
-            out += &line;
-            out += "\n";
-            continue;
-        }
-        let why = match state {
-            "lingering" => job.child.map(|group| {
-                format!(
-                    "its command exited, but {} still runs and holds the slot; `loadmaster \
-                     cancel {}` stops it",
-                    describe_group(group.pgid, &group.members()),
-                    job.id
-                )
-            }),
-            "orphaned" => Some(
-                "its loadmaster is gone; the task still runs and holds the slot until its \
-                 process group exits"
-                    .to_owned(),
-            ),
-            "parked" => {
-                let until = job.parked_at.unwrap_or_default() + PARK_TTL;
-                Some(format!(
-                    "gave up waiting; its place is kept {} more for a re-run of the same \
-                     command from there",
-                    format_ms(until.saturating_sub(time::now()))
-                ))
-            }
-            "waiting" if job.measure_only => None,
-            "waiting" => explained.get(&job.id).map(|admission| match admission {
-                Admission::Admitted { cores } if *cores < job.weight => {
-                    format!("about to start, with {cores} of its {} cores", job.weight)
-                }
-                Admission::Admitted { .. } => "about to start".to_owned(),
-                Admission::Waiting(wait) => {
-                    format!("{}; waits for {wait}", format_ahead(wait.ahead))
-                }
-            }),
-            _ => None,
-        };
-        if let Some(why) = why {
+        if let Some(why) = self.why().filter(|_| says_why) {
             line += &format!(": {why}");
         }
-        out += &line;
-        out += "\n";
+        line + "\n"
     }
-    out
-}
 
-/// The checks of the checkout `here` that ended lately, latest first: what
-/// became of a run whose output an agent lost (its tool timed out, say).
-fn recent_lines(recent: &[&Record]) -> String {
-    if recent.is_empty() {
-        return String::new();
-    }
-    let mut out = "\nended lately, from this checkout:\n".to_owned();
-    for check in recent {
-        let ago = format_since(check.ended_at());
-        let ran = check
-            .run_ms
-            .map_or(String::new(), |ms| format!(" in {}", format_ms(ms)));
-        let code = check
-            .exit_code
-            .map_or(String::new(), |code| format!(" (exit {code})"));
-        out += &format!(
-            "#{} `{}` {}{ran}{code}, {ago} ago\n",
-            check.job,
-            check.task,
-            result_words(check.result())
-        );
-    }
-    out
-}
-
-/// A check's result, as `status` words it.
-fn result_words(result: CheckResult) -> &'static str {
-    match result {
-        CheckResult::Passed => "passed",
-        CheckResult::Failed => "failed",
-        CheckResult::Killed => "was killed or stopped",
-        CheckResult::LeftLine => "left the line without running",
-        CheckResult::NotRun => "could not start",
-        CheckResult::Canceled => "was canceled",
-    }
-}
-
-/// How long ago a check may have ended to count as lately.
-const LATELY: u64 = 30 * 60_000;
-/// At most this many checks that ended lately are shown.
-const RECENT: usize = 5;
-
-/// The checks of `checkout` that ended lately, latest first: not one that
-/// gave up and keeps its place, or resumed it.
-fn recent_checks<'c>(checks: &'c [Record], checkout: &Path, queued: &[Job]) -> Vec<&'c Record> {
-    let since = time::now() - LATELY;
-    let checkout = checkout.to_string_lossy();
-    let mut recent: Vec<&Record> = checks
-        .iter()
-        .filter(|c| c.checkout == checkout && c.ended_at() >= since)
-        .filter(|c| {
-            // A job ID can come back in a queue made anew.
-            !queued
-                .iter()
-                .any(|job| (job.id, job.enqueued_at) == (c.job, c.queued_at))
+    fn why(&self) -> Option<String> {
+        let job = &self.judged;
+        Some(match (job.state, &self.wait) {
+            (State::Running, _) => return None,
+            (State::Orphaned, _) => "its loadmaster is gone; the task still runs and holds the \
+                                     slot until its process group exits"
+                .to_owned(),
+            (State::Lingering, _) => format!(
+                "its command exited, but {} still runs and holds the slot; `loadmaster cancel {}` \
+                 stops it",
+                describe_group(self.pgid?, self.processes.as_deref()?),
+                job.id
+            ),
+            (State::Parked, _) => format!(
+                "gave up waiting; its place is kept {} more for a re-run of the same command from \
+                 there",
+                format_ms((self.parked_at_ms? + PARK_TTL).saturating_sub(time::now()))
+            ),
+            (State::Waiting, _) if job.measure_only => return None,
+            (State::Waiting, Some(Admission::Admitted { cores })) if *cores < job.weight => {
+                format!("about to start, with {cores} of its {} cores", job.weight)
+            }
+            (State::Waiting, Some(Admission::Waiting(wait))) => {
+                format!("{}; waits for {wait}", format_ahead(wait.ahead))
+            }
+            (State::Waiting, _) => "about to start".to_owned(),
         })
-        .collect();
-    recent.sort_by_key(|c| std::cmp::Reverse(c.ended_at()));
-    recent.truncate(RECENT);
-    recent
+    }
 }
 
-fn plural(n: u32) -> &'static str {
-    if n == 1 { "" } else { "s" }
+impl Ended {
+    fn line(&self) -> String {
+        let how = match self.result {
+            CheckResult::Passed => "passed",
+            CheckResult::Failed => "failed",
+            CheckResult::Killed => "was killed or stopped",
+            CheckResult::LeftLine => "left the line without running",
+            CheckResult::NotRun => "could not start",
+            CheckResult::Canceled => "was canceled",
+        };
+        let mut line = format!("#{} `{}` {how}", self.id, self.task);
+        if let Some(ms) = self.run_ms {
+            line += &format!(" in {}", format_ms(ms));
+        }
+        if let Some(code) = self.exit_code {
+            line += &format!(" (exit {code})");
+        }
+        line + &format!(", {} ago\n", format_since(self.ended_at_ms))
+    }
 }

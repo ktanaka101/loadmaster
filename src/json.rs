@@ -1,252 +1,320 @@
-//! `loadmaster status --json`: the queue for tools, in a documented format
-//! (README, "Status as JSON"). Fields may be added; any other change is a new
-//! format, listed as a breaking change. The table `status` prints for people
-//! may change in any release.
+//! The format of `loadmaster status --json`, whose `cpu` and `jobs` `loadmaster
+//! check --scenario` reads. Fields may be added; any other change needs another
+//! [`FORMAT`].
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fmt;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, Serializer};
 
-use crate::config::MachineConfig;
-use crate::history::Record;
-use crate::queue::{self, Admission, Job, JobId, JobState, Outside, PROTOCOL, Snapshot, Use};
-use crate::usual::Usual;
+use crate::history::{CheckResult, Record};
+use crate::process::Process;
+use crate::queue::{Admission, Job, JobId, JobState, Outside, Shortage, Use};
+use crate::usual::RunTime;
 
-/// The version of the format, in its `format` field.
-const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 2;
 
-/// What `status --json` prints.
-pub struct Status<'a> {
-    pub machine: &'a MachineConfig,
-    pub snapshot: &'a Snapshot,
-    /// The CPU busy beyond what running jobs got, if it was measured: the
-    /// rule's input for jobs that adapt to it.
-    pub outside: Option<Outside>,
-    /// Each machine-wide resource in use: name, used, capacity.
-    pub resources: &'a [(&'a str, u64, Option<u32>)],
-    /// The admission rule's decision for every job not running, with the
-    /// cores a job that may start starts with.
-    pub explained: &'a BTreeMap<JobId, Admission>,
-    /// The checkout `status` was run from, if any.
-    pub here: Option<&'a Path>,
-    /// How long jobs usually run.
-    pub usual: &'a Usual,
-    /// The checks of `here` that ended lately, latest first.
-    pub recent: &'a [&'a Record],
+#[derive(Serialize)]
+pub struct Status {
+    pub format: u32,
+    pub protocol: i64,
+    /// Always null, and `other_queues` empty: what they told of is gone.
+    pub moving: (),
+    pub other_queues: [(); 0],
+    pub capacity: u32,
+    pub capacity_source: String,
+    pub measure_only: bool,
+    pub cores_in_use: u64,
+    pub cpu: Option<Cpu>,
+    pub load_average: Option<f64>,
+    pub resources: Vec<Resource>,
+    pub reclaimed: usize,
+    pub jobs: Vec<JobStatus>,
+    pub recent: Vec<Ended>,
 }
 
-pub fn status(status: &Status) -> Value {
-    let machine = status.machine;
-    let jobs: Vec<Value> = status
-        .snapshot
-        .jobs
-        .iter()
-        .map(|job| {
-            let mut value = job_value(job, status.explained.get(&job.id));
-            value["same_checkout"] = json!(status.here == Some(job.checkout.as_path()));
-            value["usual_run"] = json!(status.usual.run_time(job));
-            value
-        })
-        .collect();
-    json!({
-        "format": FORMAT,
-        "protocol": PROTOCOL,
-        "moving": null,
-        "capacity": machine.capacity,
-        "capacity_source": machine.capacity_source.to_string(),
-        "measure_only": machine.measure_only,
-        "cores_in_use": queue::cores_in_use(&status.snapshot.jobs),
-        "cpu": status.outside.map(|outside| json!({
-            "cores": outside.cores,
-            "busy_beyond_running_jobs": outside.busy,
-            "start_limit": outside.cpu_limit(machine.capacity),
-        })),
-        "load_average": crate::cpu::load_average(),
-        "resources": status.resources.iter().map(|&(name, used, capacity)| json!({
-            "name": name,
-            "in_use": used,
-            "capacity": capacity,
-        })).collect::<Vec<_>>(),
-        "other_queues": [],
-        "reclaimed": status.snapshot.reaped.len(),
-        "jobs": jobs,
-        "recent": status.recent.iter().map(|check| json!({
-            "id": check.job,
-            "task": check.task,
-            "result": check.result(),
-            "exit_code": check.exit_code,
-            "run_ms": check.run_ms,
-            "wait_ms": check.wait_ms,
-            "ended_at_ms": check.ended_at(),
-        })).collect::<Vec<_>>(),
-    })
+#[derive(Serialize, Deserialize)]
+pub struct Cpu {
+    pub cores: u32,
+    pub busy_beyond_running_jobs: f64,
+    /// The most cores that a job may start with now.
+    #[serde(default)]
+    pub start_limit: u32,
 }
 
-/// The queue a status of this format describes, as the admission rule sees
-/// it, for `check --scenario`: its jobs in line order and the CPU busy
-/// outside the queue (`cpu`, or none). Only what the rule reads is needed of
-/// each job: `id`, `state`, `task`, `weight`, `cores` (of a running one),
-/// `uses`, `checkout`, `capacity`, `adapts_to_outside_cpu` and
-/// `measure_only`; anything else is ignored. Its states are as they are: no
-/// process is looked at, no place expires.
-pub fn scenario(value: &Value) -> Result<(Vec<Job>, Option<Outside>), String> {
-    if value["format"] != json!(FORMAT) {
-        return Err(format!(
-            "it is not a status of format {FORMAT} (`format` is {})",
-            value["format"]
-        ));
-    }
-    let outside = match &value["cpu"] {
-        Value::Null => None,
-        cpu => Some(Outside {
-            busy: cpu["busy_beyond_running_jobs"]
-                .as_f64()
-                .ok_or("`cpu` has no number `busy_beyond_running_jobs`")?,
-            cores: number(&cpu["cores"]).ok_or("`cpu` has no number `cores`")?,
-        }),
-    };
-    let mut jobs = value["jobs"]
-        .as_array()
-        .ok_or("it has no list `jobs`")?
-        .iter()
-        .map(scenario_job)
-        .collect::<Result<Vec<Job>, String>>()?;
-    jobs.sort_by_key(|job| job.id);
-    if let Some(pair) = jobs.windows(2).find(|pair| pair[0].id == pair[1].id) {
-        return Err(format!("two jobs have the ID {}", pair[0].id));
-    }
-    Ok((jobs, outside))
+#[derive(Serialize)]
+pub struct Resource {
+    pub name: String,
+    pub in_use: u64,
+    pub capacity: Option<u32>,
 }
 
-fn number(value: &Value) -> Option<u32> {
-    u32::try_from(value.as_u64()?).ok()
+#[derive(Serialize)]
+pub struct JobStatus {
+    #[serde(flatten)]
+    pub judged: JudgedJob,
+    pub dir: String,
+    /// Whether it is of the checkout that `status` runs in.
+    pub same_checkout: bool,
+    pub args: Vec<String>,
+    pub pid: Option<u32>,
+    pub pgid: Option<u32>,
+    /// `None` if nobody saw it enter its state.
+    pub state_since_ms: Option<u64>,
+    pub enqueued_at_ms: u64,
+    pub started_at_ms: Option<u64>,
+    pub parked_at_ms: Option<u64>,
+    /// What still runs of a lingering job.
+    pub processes: Option<Vec<Process>>,
+    /// `None` once it runs.
+    pub wait: Option<Admission>,
+    pub usual_run: Option<RunTime>,
 }
 
-fn scenario_job(value: &Value) -> Result<Job, String> {
-    let id: JobId = value["id"].as_i64().ok_or("a job has no number `id`")?;
-    let missing = |field: &str| format!("job #{id} has no valid `{field}`");
-    let get = |field: &str| number(&value[field]).ok_or_else(|| missing(field));
-    let flag = |field: &str| value[field].as_bool().ok_or_else(|| missing(field));
-    let state = match value["state"].as_str() {
-        Some("running" | "orphaned" | "lingering") => JobState::Running,
-        Some("waiting") => JobState::Waiting,
-        Some("parked") => JobState::Parked,
-        _ => return Err(missing("state")),
-    };
-    let uses = value["uses"]
-        .as_object()
-        .ok_or_else(|| missing("uses"))?
-        .iter()
-        .map(|(name, u)| {
-            let limit = |field: &str| match &u[field] {
-                Value::Null => Ok(None),
-                v => number(v).map(Some).ok_or_else(|| missing("uses")),
-            };
-            Ok(Use {
-                name: name.clone(),
-                amount: number(&u["amount"]).ok_or_else(|| missing("uses"))?,
-                capacity: limit("capacity")?,
-                per_checkout: limit("per_checkout")?,
-            })
-        })
-        .collect::<Result<Vec<Use>, String>>()?;
-    let checkout = PathBuf::from(
-        value["checkout"]
-            .as_str()
-            .ok_or_else(|| missing("checkout"))?,
-    );
-    Ok(Job {
-        id,
-        task: value["task"]
-            .as_str()
-            .ok_or_else(|| missing("task"))?
-            .to_owned(),
-        weight: get("weight")?,
-        // Its weight if none, as in a config.
-        min_weight: match &value["min_weight"] {
-            Value::Null => get("weight")?,
-            v => number(v).ok_or_else(|| missing("min_weight"))?,
-        },
-        state,
-        granted: match state {
-            JobState::Running => Some(get("cores")?),
-            _ => None,
-        },
-        capacity: get("capacity")?,
-        measure_only: flag("measure_only")?,
-        adapt_cpu: flag("adapts_to_outside_cpu")?,
-        uses,
-        checkout,
-        ..Job::default()
-    })
-    .and_then(|job| {
-        // As in a config; above the capacity, like a weight, it counts as
-        // all of it.
-        if (1..=job.weight).contains(&job.min_weight) {
-            return Ok(job);
+/// What the admission rule reads of a job.
+#[derive(Serialize, Deserialize)]
+pub struct JudgedJob {
+    pub id: JobId,
+    pub state: State,
+    pub task: String,
+    pub weight: u32,
+    /// Its weight if left out.
+    pub min_weight: Option<u32>,
+    /// `None` until it runs.
+    pub cores: Option<u32>,
+    pub uses: BTreeMap<String, Demand>,
+    pub checkout: String,
+    pub capacity: u32,
+    pub adapts_to_outside_cpu: bool,
+    pub measure_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Running,
+    /// Its loadmaster is gone, and its task runs.
+    Orphaned,
+    /// Its task's command exited, and other processes in its group run.
+    Lingering,
+    Waiting,
+    Parked,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Demand {
+    pub amount: u32,
+    pub capacity: Option<u32>,
+    pub per_checkout: Option<u32>,
+}
+
+/// A check that ended lately.
+#[derive(Serialize)]
+pub struct Ended {
+    pub id: JobId,
+    pub task: String,
+    pub result: CheckResult,
+    pub exit_code: Option<i32>,
+    pub run_ms: Option<u64>,
+    pub wait_ms: u64,
+    pub ended_at_ms: u64,
+}
+
+impl Serialize for Admission {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wait<'a> {
+            starts_now: bool,
+            cores: Option<u32>,
+            ahead: Option<usize>,
+            r#for: &'a [Shortage],
+            text: String,
         }
-        Err(format!(
-            "job #{id} has min_weight {}, which is not from 1 to its weight {}",
-            job.min_weight, job.weight
-        ))
-    })
+        match self {
+            Admission::Admitted { cores } => Wait {
+                starts_now: true,
+                cores: Some(*cores),
+                ahead: None,
+                r#for: &[],
+                text: "about to start".to_owned(),
+            },
+            Admission::Waiting(wait) => Wait {
+                starts_now: false,
+                cores: None,
+                ahead: Some(wait.ahead),
+                r#for: &wait.short,
+                text: wait.to_string(),
+            },
+        }
+        .serialize(to)
+    }
 }
 
-fn job_value(job: &Job, admission: Option<&Admission>) -> Value {
-    let (state, since) = crate::status::shown_state(job);
-    let processes: Option<Vec<Value>> =
-        (state == "lingering")
-            .then_some(job.child)
-            .flatten()
-            .map(|group| {
-                group
-                    .members()
-                    .iter()
-                    .map(|p| json!({ "pid": p.pid, "name": p.name }))
-                    .collect()
-            });
-    json!({
-        "id": job.id,
-        "state": state,
-        "task": job.task,
-        "weight": job.weight,
-        "min_weight": job.least(),
-        "cores": job.granted.filter(|_| job.state == JobState::Running),
-        "uses": job.uses.iter().map(|u| (u.name.clone(), json!({
-            "amount": u.amount,
-            "capacity": u.capacity,
-            "per_checkout": u.per_checkout,
-        }))).collect::<serde_json::Map<_, _>>(),
-        // Paths that are not UTF-8 have their bytes replaced.
-        "dir": job.dir.to_string_lossy(),
-        "checkout": job.checkout.to_string_lossy(),
-        "args": job.args,
-        "pid": job.owner.map(|o| o.pid),
-        "pgid": job.child.map(|c| c.pgid),
-        "state_since_ms": since,
-        "enqueued_at_ms": job.enqueued_at,
-        "started_at_ms": job.started_at,
-        "parked_at_ms": job.parked_at,
-        "capacity": job.capacity,
-        "adapts_to_outside_cpu": job.adapt_cpu,
-        "measure_only": job.measure_only,
-        "processes": processes,
-        "wait": admission.map(|admission| match admission {
-            Admission::Admitted { cores } => json!({
-                "starts_now": true,
-                "cores": cores,
-                "ahead": null,
-                "for": [],
-                "text": "about to start",
-            }),
-            Admission::Waiting(wait) => json!({
-                "starts_now": false,
-                "cores": null,
-                "ahead": wait.ahead,
-                "for": wait.short,
-                "text": wait.to_string(),
-            }),
-        }),
-    })
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            State::Running => "running",
+            State::Orphaned => "orphaned",
+            State::Lingering => "lingering",
+            State::Waiting => "waiting",
+            State::Parked => "parked",
+        })
+    }
+}
+
+impl Cpu {
+    pub fn of(outside: Outside, capacity: u32) -> Cpu {
+        Cpu {
+            cores: outside.cores,
+            busy_beyond_running_jobs: outside.busy,
+            start_limit: outside.cpu_limit(capacity),
+        }
+    }
+}
+
+impl From<&Job> for State {
+    fn from(job: &Job) -> State {
+        match job.state {
+            JobState::Waiting => State::Waiting,
+            JobState::Parked => State::Parked,
+            JobState::Running if !job.is_orphaned() => State::Running,
+            JobState::Running if job.child.is_some_and(|child| child.leader_exited()) => {
+                State::Lingering
+            }
+            JobState::Running => State::Orphaned,
+        }
+    }
+}
+
+impl From<&Job> for JudgedJob {
+    fn from(job: &Job) -> JudgedJob {
+        let demand = |used: &Use| Demand {
+            amount: used.amount,
+            capacity: used.capacity,
+            per_checkout: used.per_checkout,
+        };
+        JudgedJob {
+            id: job.id,
+            state: job.into(),
+            task: job.task.clone(),
+            weight: job.weight,
+            min_weight: Some(job.least()),
+            cores: job.granted.filter(|_| job.state == JobState::Running),
+            uses: job
+                .uses
+                .iter()
+                .map(|used| (used.name.clone(), demand(used)))
+                .collect(),
+            checkout: job.checkout.to_string_lossy().into_owned(),
+            capacity: job.capacity,
+            adapts_to_outside_cpu: job.adapt_cpu,
+            measure_only: job.measure_only,
+        }
+    }
+}
+
+impl TryFrom<JudgedJob> for Job {
+    type Error = String;
+
+    fn try_from(job: JudgedJob) -> Result<Job, String> {
+        let state = match job.state {
+            State::Running | State::Orphaned | State::Lingering => JobState::Running,
+            State::Waiting => JobState::Waiting,
+            State::Parked => JobState::Parked,
+        };
+        if state == JobState::Running && job.cores.is_none() {
+            return Err(format!("job #{} is {} without `cores`", job.id, job.state));
+        }
+        let min_weight = job.min_weight.unwrap_or(job.weight);
+        if !(1..=job.weight).contains(&min_weight) {
+            return Err(format!(
+                "job #{} has min_weight {min_weight}, which is not from 1 to its weight {}",
+                job.id, job.weight
+            ));
+        }
+        let used = |(name, demand): (String, Demand)| Use {
+            name,
+            amount: demand.amount,
+            capacity: demand.capacity,
+            per_checkout: demand.per_checkout,
+        };
+        Ok(Job {
+            id: job.id,
+            state,
+            task: job.task,
+            weight: job.weight,
+            min_weight,
+            granted: job.cores,
+            uses: job.uses.into_iter().map(used).collect(),
+            checkout: job.checkout.into(),
+            capacity: job.capacity,
+            adapt_cpu: job.adapts_to_outside_cpu,
+            measure_only: job.measure_only,
+            ..Job::default()
+        })
+    }
+}
+
+impl From<&Job> for JobStatus {
+    fn from(job: &Job) -> JobStatus {
+        let judged = JudgedJob::from(job);
+        let is_orphaned = matches!(judged.state, State::Orphaned | State::Lingering);
+        // Its loadmaster handed it over, or was killed, which nobody saw.
+        let seen = !is_orphaned || job.owner.is_none();
+        let lingering = job.child.filter(|_| judged.state == State::Lingering);
+        JobStatus {
+            dir: job.dir.to_string_lossy().into_owned(),
+            same_checkout: false,
+            args: job.args.clone(),
+            pid: job.owner.map(|owner| owner.pid),
+            pgid: job.child.map(|child| child.pgid),
+            state_since_ms: job.state_since.filter(|_| seen),
+            enqueued_at_ms: job.enqueued_at,
+            started_at_ms: job.started_at,
+            parked_at_ms: job.parked_at,
+            processes: lingering.map(|group| group.members()),
+            wait: None,
+            usual_run: None,
+            judged,
+        }
+    }
+}
+
+impl From<&Record> for Ended {
+    fn from(check: &Record) -> Ended {
+        Ended {
+            id: check.job,
+            task: check.task.clone(),
+            result: check.result(),
+            exit_code: check.exit_code,
+            run_ms: check.run_ms,
+            wait_ms: check.wait_ms,
+            ended_at_ms: check.ended_at(),
+        }
+    }
+}
+
+/// The jobs of a status, in line order, and the CPU busy outside the queue.
+pub fn scenario(status: &str) -> Result<(Vec<Job>, Option<Outside>), String> {
+    #[derive(Deserialize)]
+    struct Scenario {
+        cpu: Option<Cpu>,
+        jobs: Vec<JudgedJob>,
+    }
+    let value: serde_json::Value = serde_json::from_str(status).map_err(|e| e.to_string())?;
+    if value["format"] != FORMAT {
+        return Err(format!("it is not a status of format {FORMAT}"));
+    }
+    let Scenario { cpu, jobs } = serde_json::from_str(status).map_err(|e| e.to_string())?;
+    let jobs: Result<Vec<Job>, String> = jobs.into_iter().map(Job::try_from).collect();
+    let mut jobs = jobs?;
+    jobs.sort_by_key(|job| job.id);
+    if let Some([job, _]) = jobs.array_windows().find(|[a, b]| a.id == b.id) {
+        return Err(format!("two jobs have the ID {}", job.id));
+    }
+    let outside = cpu.map(|cpu| Outside {
+        busy: cpu.busy_beyond_running_jobs,
+        cores: cpu.cores,
+    });
+    Ok((jobs, outside))
 }
