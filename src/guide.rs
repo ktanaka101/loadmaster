@@ -4,18 +4,17 @@
 //! there is no config, or a broken one: a guide that needed a working
 //! setup could not say how to fix one.
 
-use std::env;
-use std::fs;
 use std::path::Path;
 
 use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::{Error, Result};
-use crate::report::format_duration;
-use crate::usual::{Setting, Usual};
+use crate::queue::Job;
+use crate::time::format_ms;
+use crate::usual::Usual;
 use crate::words::{print, tilde};
 
 pub fn run() -> Result<i32> {
-    let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
+    let cwd = config::current_dir()?;
     let mut out = format!(
         "loadmaster {}: how AI agents run checks on this machine. Read it once per session, and \
          again after `.loadmaster.toml` changes.\n\n",
@@ -49,7 +48,7 @@ pub fn run() -> Result<i32> {
                 "\n{}: invalid ({e}). `loadmaster check` says what to fix.\n",
                 tilde(&path)
             ),
-            Ok(repo) => tasks(&repo, machine.as_ref().ok(), state_dir.as_deref()),
+            Ok(repo) => tasks(&repo, &machine.unwrap_or_default(), state_dir.as_deref()),
         },
     };
     out += RULES;
@@ -59,9 +58,8 @@ pub fn run() -> Result<i32> {
 
 /// The tasks of `repo`, one line each: what an agent needs to choose one
 /// and run it.
-fn tasks(repo: &RepoConfig, machine: Option<&MachineConfig>, state_dir: Option<&Path>) -> String {
+fn tasks(repo: &RepoConfig, machine: &MachineConfig, state_dir: Option<&Path>) -> String {
     let usual = state_dir.map_or_else(Usual::default, Usual::load);
-    let checkout = fs::canonicalize(repo.dir()).unwrap_or_else(|_| repo.dir().to_owned());
     let mut out = format!(
         "\nTasks of {} (run one with `loadmaster run <task>`; it runs in {}; give extra \
          arguments after `--`, e.g. `loadmaster run <task> -- path/to/one.test.ts`):\n",
@@ -72,15 +70,10 @@ fn tasks(repo: &RepoConfig, machine: Option<&MachineConfig>, state_dir: Option<&
         out += "- none defined\n";
     }
     for task in repo.tasks() {
-        let capacity = machine.map_or(task.weight, |m| m.capacity);
-        let weight = task.weight.min(capacity);
-        let mut facts = vec![format!("weight {weight}")];
-        if let Some(least) = task
-            .min_weight
-            .map(|l| l.min(weight))
-            .filter(|&l| l < weight)
-        {
-            facts.push(format!("may start with {least}"));
+        let job = Job::of(task, repo, machine);
+        let mut facts = vec![format!("weight {}", job.weight)];
+        if job.min_weight < job.weight {
+            facts.push(format!("may start with {}", job.min_weight));
         }
         if !task.uses.is_empty() {
             let uses: Vec<String> = task.uses.keys().map(|name| format!("`{name}`")).collect();
@@ -90,8 +83,8 @@ fn tasks(repo: &RepoConfig, machine: Option<&MachineConfig>, state_dir: Option<&
             let codes: Vec<String> = task.ok_exit_codes.iter().map(i32::to_string).collect();
             facts.push(format!("passes on exit {}", codes.join(" or ")));
         }
-        if let Some(run) = usual.run_time(&Setting::of_task(&checkout, task, capacity)) {
-            facts.push(format!("usually {}", format_duration(run.median)));
+        if let Some(run) = usual.run_time(&job) {
+            facts.push(format!("usually {}", format_ms(run.median_ms)));
         }
         out += &format!("- {} ({})", task.name, facts.join("; "));
         if let Some(description) = &task.description {

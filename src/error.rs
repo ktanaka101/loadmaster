@@ -45,27 +45,6 @@ pub enum Error {
         available: Vec<(String, u32, Option<String>)>,
     },
 
-    #[error(
-        "{reason}\n\
-         `loadmaster run` was started with LOADMASTER_HELD set, so it would run in that job's slot; \
-         unset LOADMASTER_HELD if it leaked into this environment"
-    )]
-    InvalidHeld { reason: String },
-
-    #[error(
-        "{reason}\n\
-         a nested `loadmaster run` uses the slot of the job that holds it, and waiting for more \
-         from inside that slot could deadlock"
-    )]
-    NestedDoesNotFit { reason: String },
-
-    #[error(
-        "{reason}\n\
-         a nested `loadmaster run` runs in the process group of the job that holds it, and is \
-         stopped as that job is"
-    )]
-    NestedStopSignal { reason: String },
-
     #[error("{var}={value} is invalid: expected {expected}")]
     InvalidEnv {
         var: &'static str,

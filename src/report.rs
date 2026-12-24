@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
 
 use crate::config;
 use crate::error::{Error, Result};
 use crate::history::{self, CheckResult, Record};
 use crate::process;
+use crate::run::SATURATED;
+use crate::time::{format_ms, format_time, parse_time};
 use crate::words::print;
 
 #[derive(clap::Args)]
@@ -19,11 +20,11 @@ pub struct Args {
     /// Only checks that got in line from this time on: a period ago (12h,
     /// 7d, 2w) or a local time (2026-10-12T16:44, 2026-10-12)
     #[arg(long, value_name = "TIME", value_parser = parse_time)]
-    since: Option<Time>,
+    since: Option<u64>,
 
     /// Only checks that got in line before this time, given like --since
     #[arg(long, value_name = "TIME", value_parser = parse_time)]
-    until: Option<Time>,
+    until: Option<u64>,
 
     /// Only checks run from a directory whose path contains TEXT, e.g. a
     /// project name shared by its worktrees
@@ -41,18 +42,15 @@ pub struct Args {
 pub fn run(args: Args) -> Result<i32> {
     let state_dir = config::state_dir()?;
     let (records, unreadable) = history::read(&state_dir)?;
-    let now = history::unix_ms(SystemTime::now());
-    let since = args.since.map(|time| time.at(now));
-    let until = args.until.map(|time| time.at(now));
-    if let (Some(since), Some(until)) = (since, until)
+    if let (Some(since), Some(until)) = (args.since, args.until)
         && until <= since
     {
         return Err(Error::Usage("--until must be after --since".to_owned()));
     }
     let options = Options {
         source: &history::path(&state_dir),
-        since,
-        until,
+        since: args.since,
+        until: args.until,
         dir: args.dir.as_deref(),
         args: args.args.as_deref(),
         unreadable,
@@ -149,7 +147,7 @@ pub struct Options<'a> {
     pub args: Option<&'a str>,
     /// Lines of the log that could not be read.
     pub unreadable: usize,
-    pub cpus: Option<usize>,
+    pub cpus: Option<u32>,
 }
 
 /// The checks `options` keep, and those of them stopped with `loadmaster
@@ -337,7 +335,7 @@ fn section(
     measure_only: bool,
     capacity: u32,
     checks: &[Record],
-    cpus: Option<usize>,
+    cpus: Option<u32>,
 ) -> (String, Flags) {
     let mode = if measure_only {
         "measure-only"
@@ -384,7 +382,7 @@ fn section(
 /// How many of the checks that failed or were killed ran while the machine's
 /// CPUs were nearly all busy, inside the queue or outside it: those may have
 /// failed from the load rather than the code.
-fn saturated_line(checks: &[Record], cpus: Option<usize>) -> String {
+fn saturated_line(checks: &[Record], cpus: Option<u32>) -> String {
     let Some(cpus) = cpus else {
         return String::new();
     };
@@ -398,7 +396,10 @@ fn saturated_line(checks: &[Record], cpus: Option<usize>) -> String {
     }
     let saturated = bad
         .iter()
-        .filter(|c| c.machine_busy.is_some_and(|b| b >= SATURATED * cpus as f64))
+        .filter(|c| {
+            c.machine_busy
+                .is_some_and(|b| b >= SATURATED * f64::from(cpus))
+        })
         .count();
     format!(
         "failed or killed with the CPUs {:.0}% busy or more while they ran: {saturated} of {}\n",
@@ -406,10 +407,6 @@ fn saturated_line(checks: &[Record], cpus: Option<usize>) -> String {
         bad.len()
     )
 }
-
-/// The share of the CPUs busy above which a failed check counts as run on a
-/// saturated machine; `loadmaster run` notes those as they happen.
-pub const SATURATED: f64 = 0.95;
 
 /// A task with one weight, one least it may start with, and one set of
 /// resources: a row of the table.
@@ -521,11 +518,7 @@ fn task_table(checks: &[Record]) -> (String, Flags) {
     ];
     let mut rows = vec![header.map(String::from).to_vec()];
     let mut flags = Flags::default();
-    let ms = |v: Option<u64>| {
-        v.map_or("-".to_owned(), |ms| {
-            format_duration(Duration::from_millis(ms))
-        })
-    };
+    let ms = |ms: Option<u64>| ms.map_or("-".to_owned(), format_ms);
     for row in self::rows(checks) {
         flags.weight |= row.over_weight;
         flags.grant |= row.over_grant.is_some_and(|n| n > 0);
@@ -589,149 +582,6 @@ fn task_table(checks: &[Record]) -> (String, Flags) {
         out += "\n";
     }
     (out, flags)
-}
-
-/// A point in time for `--since` and `--until`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Time {
-    /// That long before now.
-    Ago(Duration),
-    /// Unix milliseconds.
-    At(u64),
-}
-
-impl Time {
-    /// In Unix milliseconds, `now_ms` being the current time.
-    pub fn at(self, now_ms: u64) -> u64 {
-        match self {
-            Time::Ago(period) => {
-                now_ms.saturating_sub(u64::try_from(period.as_millis()).unwrap_or(u64::MAX))
-            }
-            Time::At(ms) => ms,
-        }
-    }
-}
-
-/// Parses `--since` and `--until`: a period ago (a number followed by `m`,
-/// `h`, `d` or `w`) or a local time (`2026-10-12T16:44`, `2026-10-12 16:44`
-/// or `2026-10-12`), so a report can cover the time around a change.
-pub fn parse_time(text: &str) -> std::result::Result<Time, String> {
-    parse_period(text)
-        .map(Time::Ago)
-        .or_else(|_| local_time(text).map(Time::At).ok_or(()))
-        .map_err(|()| {
-            format!(
-                "expected a period like 7d or 12h, or a local time like 2026-10-12T16:44 or \
-                 2026-10-12; got `{text}`"
-            )
-        })
-}
-
-/// A local date and time as Unix milliseconds, if it exists.
-fn local_time(text: &str) -> Option<u64> {
-    let (date, time) = match text.split_once(['T', ' ']) {
-        Some((date, time)) => (date, Some(time)),
-        None => (text, None),
-    };
-    let number = |s: &str, digits: usize| -> Option<i32> {
-        (s.len() == digits && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse().ok())
-            .flatten()
-    };
-    let mut parts = date.split('-');
-    let year = number(parts.next()?, 4)?;
-    let month = number(parts.next()?, 2)?;
-    let day = number(parts.next()?, 2)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let (hour, minute) = match time {
-        None => (0, 0),
-        Some(time) => {
-            let (hour, minute) = time.split_once(':')?;
-            (number(hour, 2)?, number(minute, 2)?)
-        }
-    };
-    if !(1..=12).contains(&month) || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
-        return None;
-    }
-    // SAFETY: an all-zero `tm` is a valid value to fill in.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = minute;
-    // Let the C library decide whether daylight saving time applies.
-    tm.tm_isdst = -1;
-    // SAFETY: `tm` is valid for the duration of the call.
-    let secs = unsafe { libc::mktime(&mut tm) };
-    // mktime moves a time that does not exist into one that does: February
-    // 30 into March, 02:30 on the night clocks skip from 02:00 to 03:00 into
-    // 03:30. Such a time is not accepted.
-    let moved = (tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) != (month - 1, day, hour, minute);
-    if secs == -1 || moved {
-        return None;
-    }
-    // A time before 1970 in UTC (midnight on 1970-01-01 east of Greenwich)
-    // means "from the start".
-    u64::try_from(secs.max(0)).ok()?.checked_mul(1000)
-}
-
-/// A number followed by `m`, `h`, `d` or `w`.
-fn parse_period(text: &str) -> std::result::Result<Duration, String> {
-    let split = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let unit_secs = match unit {
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 7 * 86_400,
-        _ => {
-            return Err(format!(
-                "expected a number followed by m, h, d or w, like 7d; got `{text}`"
-            ));
-        }
-    };
-    let number: u64 = number.parse().map_err(|_| {
-        format!("expected a number followed by m, h, d or w, like 7d; got `{text}`")
-    })?;
-    Ok(Duration::from_secs(number.saturating_mul(unit_secs)))
-}
-
-/// A short human-readable duration: `0.4s`, `12s`, `3m05s`, `2h10m`.
-pub fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs();
-    match secs {
-        0..10 => format!("{:.1}s", d.as_secs_f64()),
-        10..60 => format!("{secs}s"),
-        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
-        _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
-    }
-}
-
-/// Unix milliseconds as local time, `2026-10-11 09:12`.
-pub fn format_time(unix_ms: u64) -> String {
-    // libc deprecates `time_t` on musl ahead of a change in its size; this
-    // works with either size.
-    #[allow(deprecated)]
-    let secs = libc::time_t::try_from(unix_ms / 1000).unwrap_or(libc::time_t::MAX);
-    // SAFETY: an all-zero `tm` is a valid value to be overwritten.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the duration of the call.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return format!("{unix_ms} ms");
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
 }
 
 #[cfg(test)]
@@ -1117,43 +967,5 @@ mod tests {
         assert!(text.contains("1 check(s)"), "{text}");
         let text = render(&entries, &args("--watch"));
         assert!(text.contains("no checks with such arguments"), "{text}");
-    }
-
-    #[test]
-    fn a_point_in_time_is_a_period_ago_or_a_local_time() {
-        assert_eq!(parse_time("90m"), Ok(Time::Ago(Duration::from_secs(5_400))));
-        assert_eq!(
-            parse_time("7d"),
-            Ok(Time::Ago(Duration::from_secs(604_800)))
-        );
-        assert_eq!(
-            parse_time("2w"),
-            Ok(Time::Ago(Duration::from_secs(1_209_600)))
-        );
-        let at = |text| match parse_time(text) {
-            Ok(Time::At(ms)) => format_time(ms),
-            other => panic!("{text}: {other:?}"),
-        };
-        assert_eq!(at("2026-10-12T16:44"), "2026-10-12 16:44");
-        assert_eq!(at("2026-10-12 16:44"), "2026-10-12 16:44");
-        assert_eq!(at("2026-10-12"), "2026-10-12 00:00");
-        for bad in [
-            "",
-            "7",
-            "d",
-            "7s",
-            "-1d",
-            "1.5h",
-            "2026-13-01",
-            "2026-02-30",
-            "2026-10-12T24:00",
-            "2026-10-12T16:60",
-            "2026-10-12T16",
-            "yesterday",
-        ] {
-            assert!(parse_time(bad).is_err(), "{bad}");
-        }
-        assert_eq!(Time::Ago(Duration::from_secs(60)).at(100_000), 40_000);
-        assert_eq!(Time::At(7).at(100_000), 7);
     }
 }

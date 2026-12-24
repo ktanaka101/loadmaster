@@ -3,18 +3,15 @@
 //! format, listed as a breaking change. The table `status` prints for people
 //! may change in any release.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::config::MachineConfig;
 use crate::history::Record;
 use crate::process;
-use crate::queue::{
-    Admission, Cause, Decision, Job, JobId, JobRef, JobState, Need, Outside, PROTOCOL, Shortage,
-    Snapshot, Use, Wait,
-};
+use crate::queue::{self, Admission, Job, JobId, JobState, Outside, PROTOCOL, Snapshot, Use};
 use crate::usual::Usual;
 
 /// The version of the format, in its `format` field.
@@ -31,7 +28,7 @@ pub struct Status<'a> {
     pub resources: &'a [(&'a str, u64, Option<u32>)],
     /// The admission rule's decision for every job not running, with the
     /// cores a job that may start starts with.
-    pub explained: &'a [Decision],
+    pub explained: &'a BTreeMap<JobId, Admission>,
     /// The checkout `status` was run from, if any.
     pub here: Option<&'a Path>,
     /// How long jobs usually run.
@@ -47,19 +44,9 @@ pub fn status(status: &Status) -> Value {
         .jobs
         .iter()
         .map(|job| {
-            let decision = status
-                .explained
-                .iter()
-                .find(|decision| decision.id == job.id);
-            let mut value = job_value(job, decision);
+            let mut value = job_value(job, status.explained.get(&job.id));
             value["same_checkout"] = json!(status.here == Some(job.checkout.as_path()));
-            value["usual_run"] = status.usual.of_job(job).map_or(Value::Null, |usual| {
-                json!({
-                    "median_ms": u64::try_from(usual.median.as_millis()).unwrap_or(u64::MAX),
-                    "runs": usual.runs,
-                    "latest_at_ms": usual.latest_at,
-                })
-            });
+            value["usual_run"] = json!(status.usual.run_time(job));
             value
         })
         .collect();
@@ -70,7 +57,7 @@ pub fn status(status: &Status) -> Value {
         "capacity": machine.capacity,
         "capacity_source": machine.capacity_source.to_string(),
         "measure_only": machine.measure_only,
-        "cores_in_use": status.snapshot.used(),
+        "cores_in_use": queue::cores_in_use(&status.snapshot.jobs),
         "cpu": status.outside.map(|outside| json!({
             "cores": outside.cores,
             "busy_beyond_running_jobs": outside.busy,
@@ -177,31 +164,22 @@ fn scenario_job(value: &Value) -> Result<Job, String> {
             .ok_or_else(|| missing("task"))?
             .to_owned(),
         weight: get("weight")?,
-        state,
-        dir: checkout.clone(),
-        args: Vec::new(),
-        command: String::new(),
-        owner: None,
-        child: None,
-        enqueued_at: UNIX_EPOCH,
-        parked_at: None,
-        started_at: None,
-        capacity: get("capacity")?,
-        measure_only: flag("measure_only")?,
-        uses,
-        checkout,
-        adapt_cpu: flag("adapts_to_outside_cpu")?,
-        stop_signal: libc::SIGTERM,
-        granted: match state {
-            JobState::Running => Some(get("cores")?),
-            _ => None,
-        },
-        state_since: None,
         // Its weight if none, as in a config.
         min_weight: match &value["min_weight"] {
             Value::Null => get("weight")?,
             v => number(v).ok_or_else(|| missing("min_weight"))?,
         },
+        state,
+        granted: match state {
+            JobState::Running => Some(get("cores")?),
+            _ => None,
+        },
+        capacity: get("capacity")?,
+        measure_only: flag("measure_only")?,
+        adapt_cpu: flag("adapts_to_outside_cpu")?,
+        uses,
+        checkout,
+        ..Job::default()
     })
     .and_then(|job| {
         // As in a config; above the capacity, like a weight, it counts as
@@ -216,13 +194,7 @@ fn scenario_job(value: &Value) -> Result<Job, String> {
     })
 }
 
-fn unix_ms(t: SystemTime) -> Option<u64> {
-    t.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-fn job_value(job: &Job, decision: Option<&Decision>) -> Value {
+fn job_value(job: &Job, admission: Option<&Admission>) -> Value {
     let (state, since) = crate::status::shown_state(job);
     let processes: Option<Vec<Value>> =
         (state == "lingering")
@@ -253,84 +225,29 @@ fn job_value(job: &Job, decision: Option<&Decision>) -> Value {
         "args": job.args,
         "pid": job.owner.map(|o| o.pid),
         "pgid": job.child.map(|c| c.pgid),
-        "state_since_ms": since.and_then(unix_ms),
-        "enqueued_at_ms": unix_ms(job.enqueued_at),
-        "started_at_ms": job.started_at.and_then(unix_ms),
-        "parked_at_ms": job.parked_at.and_then(unix_ms),
+        "state_since_ms": since,
+        "enqueued_at_ms": job.enqueued_at,
+        "started_at_ms": job.started_at,
+        "parked_at_ms": job.parked_at,
         "capacity": job.capacity,
         "adapts_to_outside_cpu": job.adapt_cpu,
         "measure_only": job.measure_only,
         "processes": processes,
-        "wait": decision.map(|decision| match &decision.admission {
-            Admission::Admitted => json!({
+        "wait": admission.map(|admission| match admission {
+            Admission::Admitted { cores } => json!({
                 "starts_now": true,
-                "cores": decision.cores,
+                "cores": cores,
                 "ahead": null,
                 "for": [],
                 "text": "about to start",
             }),
-            Admission::Waiting(wait) => wait_value(wait),
+            Admission::Waiting(wait) => json!({
+                "starts_now": false,
+                "cores": null,
+                "ahead": wait.ahead,
+                "for": wait.short,
+                "text": wait.to_string(),
+            }),
         }),
     })
-}
-
-fn wait_value(wait: &Wait) -> Value {
-    json!({
-        "starts_now": false,
-        "cores": null,
-        "ahead": wait.ahead,
-        "for": wait.short.iter().map(shortage_value).collect::<Vec<_>>(),
-        "text": wait.waits_for(),
-    })
-}
-
-fn ids(jobs: &[JobRef]) -> Vec<JobId> {
-    jobs.iter().map(|job| job.id).collect()
-}
-
-fn shortage_value(shortage: &Shortage) -> Value {
-    let (need, resource) = match &shortage.need {
-        Need::Cores => ("cores", None),
-        Need::Resource(name) => ("resource", Some(name)),
-        Need::CheckoutResource(name) => ("checkout_resource", Some(name)),
-    };
-    let mut value = json!({
-        "need": need,
-        "resource": resource,
-        "amount": shortage.amount,
-    });
-    let cause = match &shortage.cause {
-        Cause::InUse {
-            used,
-            limit,
-            by,
-            limit_by,
-            outside,
-        } => json!({
-            "reason": "in_use",
-            "used": used,
-            "limit": limit,
-            "limit_set_by": limit_by.as_ref().map(|job| job.id),
-            "held_by": ids(by),
-            "cpu_outside": outside.map(|o| json!({ "busy": o.busy, "cores": o.cores })),
-        }),
-        Cause::BesideStart {
-            start,
-            used,
-            limit,
-            beside,
-            limit_by,
-        } => json!({
-            "reason": "beside_start",
-            "used": used,
-            "limit": limit,
-            "limit_set_by": limit_by.as_ref().map(|job| job.id),
-            "start": start.id,
-            "beside": beside.as_deref().map(ids),
-        }),
-    };
-    if let (Value::Object(value), Value::Object(cause)) = (&mut value, cause) {
-        value.extend(cause);
-    }
-    value
 }

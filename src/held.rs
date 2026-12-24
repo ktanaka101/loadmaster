@@ -1,15 +1,18 @@
-//! `loadmaster held`, and the check of a holder that nested runs share.
+//! What runs inside a job: `loadmaster held`, and a `loadmaster run`, which runs
+//! in that job's slot.
 
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
-use crate::config::RepoConfig;
+use crate::config::{self, RepoConfig, Task};
 use crate::error::{Error, Result};
 use crate::queue::{self, Job, JobId, JobState, Queue};
-use crate::runner::HELD_ENV;
-use crate::words::say;
+use crate::run::cannot_run;
+use crate::runner::{self, HELD_ENV, signal_name};
+use crate::words::{say, who};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,8 +31,7 @@ const EXIT_NOT_HELD: i32 = 1;
 /// the job fails (see [`take_refusals`]); outside one, the agent that ran the
 /// script reads why, and what to run instead.
 pub fn run(args: Args) -> Result<i32> {
-    let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
-    let checkout = RepoConfig::locate(&cwd)?;
+    let config = RepoConfig::locate(&config::current_dir()?)?;
     let asked = std::iter::once("loadmaster held".to_owned())
         .chain(args.uses.iter().map(|name| format!("--uses {name}")))
         .collect::<Vec<_>>()
@@ -44,14 +46,14 @@ pub fn run(args: Args) -> Result<i32> {
             "loadmaster: not running through loadmaster: {reason}\n\
              loadmaster: next: run it with `loadmaster run <task>` instead; `loadmaster guide` \
              lists the tasks of {}",
-            checkout.display()
+            config.display()
         );
         Ok(EXIT_NOT_HELD)
     };
     let Some(value) = env::var_os(HELD_ENV).filter(|v| !v.is_empty()) else {
         return not_held(format!("{HELD_ENV} is not set"));
     };
-    let job = match holder_here(&value.to_string_lossy(), &checkout)? {
+    let job = match holder_here(&value.to_string_lossy(), &config)? {
         Ok(job) => job,
         Err(reason) => return not_held(reason),
     };
@@ -71,10 +73,14 @@ pub fn run(args: Args) -> Result<i32> {
 /// The job that `value` (a LOADMASTER_HELD) names, if it is running and was
 /// started from the checkout of `config`, this checkout's .loadmaster.toml;
 /// otherwise why not. Both `held` and nested runs check this.
-pub fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job, String>> {
+fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job, String>> {
     let (_, queue) = queue::open()?;
-    let job = match value.trim().parse::<JobId>() {
-        Ok(id) => queue.holder(id)?,
+    let running = |id: JobId| -> Result<Option<Job>> {
+        let mut jobs = queue.snapshot()?.jobs.into_iter();
+        Ok(jobs.find(|job| job.id == id && job.state == JobState::Running))
+    };
+    let job = match value.trim().parse() {
+        Ok(id) => running(id)?,
         Err(_) => None,
     };
     let Some(job) = job else {
@@ -82,11 +88,7 @@ pub fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job
             "{HELD_ENV}={value} does not refer to a running job"
         )));
     };
-    // A checkout is the resolved directory of its .loadmaster.toml, as for
-    // per-checkout limits: a symlink to the same checkout matches, a worktree
-    // whose config is a symlink to another's file does not.
-    let here = config.parent().and_then(|dir| fs::canonicalize(dir).ok());
-    if here.as_ref() != Some(&job.checkout) {
+    if config::checkout(config) != job.checkout {
         return Ok(Err(format!(
             "job #{} (`{}`) was started from another checkout, in {}",
             job.id,
@@ -95,6 +97,75 @@ pub fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job
         )));
     }
     Ok(Ok(job))
+}
+
+/// Runs `task` in the slot of the job that `value` (a LOADMASTER_HELD) names: to
+/// wait for more from inside it could deadlock.
+pub fn run_nested(value: &str, repo: &RepoConfig, task: &Task, args: &[String]) -> Result<i32> {
+    let holder = match holder_here(value, repo.path())? {
+        Ok(holder) => holder,
+        Err(reason) => {
+            return Err(Error::Usage(format!(
+                "{reason}\n`loadmaster run` was started with {HELD_ENV} set, so it would run in \
+                 that job's slot; unset {HELD_ENV} if it leaked into this environment"
+            )));
+        }
+    };
+    if let Some(reason) = does_not_fit(task, &holder) {
+        return Err(Error::Usage(format!(
+            "{reason}, or run `{}` on its own\na nested `loadmaster run` runs in the slot and the \
+             process group of the job that it is started in",
+            task.name
+        )));
+    }
+    let err = runner::command(&task.cmd, args, repo.dir()).exec();
+    Ok(cannot_run(&task.cmd[0], &err))
+}
+
+/// Why `task` cannot run in the slot of `holder`, and what to change.
+fn does_not_fit(task: &Task, holder: &Job) -> Option<String> {
+    let holds = who(holder.id, &holder.task);
+    let weight = task.weight.min(holder.capacity);
+    let least = task.min_weight.unwrap_or(weight).min(weight);
+    if least > holder.cores() {
+        let fix = if holder.cores() < holder.weight {
+            format!(
+                "give `{}` a min_weight of at most {}",
+                task.name,
+                holder.cores()
+            )
+        } else {
+            format!("give `{}` a weight of at least {least}", holder.task)
+        };
+        return Some(format!(
+            "`{}` needs {least} cores, more than the {} that job {holds}, which it would run in, \
+             holds: {fix}",
+            task.name,
+            holder.cores()
+        ));
+    }
+    for (name, &amount) in &task.uses {
+        let held = holder.uses.iter().find(|held| held.name == *name);
+        let held = held.map_or(0, |held| held.amount);
+        if amount > held {
+            return Some(format!(
+                "`{}` uses {amount} of `{name}`, more than the {held} that job {holds}, which it \
+                 would run in, holds: add `{name} = {amount}` to the `uses` of `{}`",
+                task.name, holder.task
+            ));
+        }
+    }
+    if task.stop_signal != libc::SIGTERM && task.stop_signal != holder.stop_signal {
+        let stop = signal_name(task.stop_signal);
+        return Some(format!(
+            "`{}` stops on {stop}, but job {holds}, which it would run in, is stopped with {}: \
+             set `stop_signal = \"{stop}\"` for `{}`",
+            task.name,
+            signal_name(holder.stop_signal),
+            holder.task
+        ));
+    }
+    None
 }
 
 /// The running job whose task's process group this process is in, if any,
@@ -111,7 +182,7 @@ fn enclosing_job(queue: &Queue) -> Result<Option<Job>> {
     Ok(queue.snapshot()?.jobs.into_iter().find(|job| {
         job.state == JobState::Running
             && !job.is_orphaned()
-            && job.child.as_ref().is_some_and(|g| g.pgid == group)
+            && job.child.is_some_and(|child| child.pgid == group)
     }))
 }
 

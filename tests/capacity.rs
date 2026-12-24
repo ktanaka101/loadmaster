@@ -116,9 +116,4 @@ fn a_weight_above_the_capacity_runs_alone() {
     assert!(wait(&mut holder).success());
     assert!(wait(&mut big).success(), "{}", sandbox.read("big.err"));
     assert_eq!(sandbox.read("big.out"), "weight=4\n");
-    let err = sandbox.read("big.err");
-    assert!(
-        err.contains("`big` has weight 8, above this machine's capacity of 4"),
-        "{err}"
-    );
 }

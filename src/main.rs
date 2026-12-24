@@ -15,6 +15,7 @@ mod report;
 mod run;
 mod runner;
 mod status;
+mod time;
 mod tune;
 mod usual;
 mod words;

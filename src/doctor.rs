@@ -6,11 +6,9 @@
 //! file does not show.
 
 use std::env;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -31,7 +29,7 @@ pub fn run(args: Args) -> Result<i32> {
     let mut findings = Vec::new();
     let home = env::var_os("HOME").map(PathBuf::from);
     findings.push(binary());
-    let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
+    let cwd = config::current_dir()?;
     let repo = repo(&cwd, &mut findings);
     findings.push(match MachineConfig::load() {
         Ok(machine) => ok(
@@ -203,27 +201,9 @@ fn repo(cwd: &Path, findings: &mut Vec<Finding>) -> Option<RepoConfig> {
     }
 }
 
-/// Whether this process may write to the state directory, tried by
-/// creating and removing a file there (the directory too, if missing).
 fn writable(dir: &Path) -> Finding {
     const CHECK: &str = "state directory";
-    // A name no other process uses, nor this one before.
-    let nanos = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tried = DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .and_then(|()| {
-            let probe = dir.join(format!(".doctor-{}-{nanos}", std::process::id()));
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&probe)
-                .and_then(|_| fs::remove_file(&probe))
-        });
-    match tried {
+    match queue::try_writing(dir) {
         Ok(()) => ok(CHECK, format!("this process may write to {}", tilde(dir))),
         // What a sandbox does: its fix is in the tool's settings.
         Err(e)
@@ -255,7 +235,7 @@ fn writable(dir: &Path) -> Finding {
 fn queue_file(dir: &Path) -> Finding {
     const CHECK: &str = "queue";
     let path = dir.join(QUEUE_DB_FILE);
-    match queue::inspect(&path) {
+    match queue::inspect(dir) {
         Ok(None) => ok(CHECK, "none yet: the first run makes it"),
         Ok(Some(jobs)) => ok(CHECK, format!("{}: {jobs} job(s) in it", tilde(&path))),
         Err(e @ Error::OtherQueue { .. }) => problem(CHECK, e.to_string(), e.next()),

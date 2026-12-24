@@ -1,18 +1,17 @@
 //! `loadmaster status`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
 
-use crate::config::{MachineConfig, RepoConfig};
+use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::Result;
 use crate::history::{self, CheckResult, Record};
 use crate::json;
 use crate::process;
-use crate::queue::{self, Admission, Decision, Job, JobId, JobState, PARK_TTL};
-use crate::report::format_duration;
+use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL};
 use crate::run::name_group;
+use crate::time::{self, format_ms, format_since};
 use crate::usual::Usual;
 use crate::words::{format_ahead, print, tilde};
 
@@ -32,15 +31,10 @@ pub fn run(args: Args) -> Result<i32> {
     let snapshot = queue.snapshot()?;
     // Each job adapts as the machine config it got in line with said.
     let adapting = machine.adapt_to_outside_cpu && !machine.measure_only;
-    let outside = if adapting
-        || snapshot
-            .jobs
-            .iter()
-            .any(|job| job.state == JobState::Waiting && job.adapt_cpu)
-    {
+    let outside = if adapting {
         queue.outside(&snapshot.jobs)?
     } else {
-        None
+        queue.outside_for(&snapshot.jobs)?
     };
     let explained = queue::explain(&snapshot.jobs, outside);
     // The checkout this is run from, if any: its jobs are marked, and what
@@ -48,7 +42,7 @@ pub fn run(args: Args) -> Result<i32> {
     let here = env::current_dir()
         .ok()
         .and_then(|cwd| RepoConfig::find(&cwd))
-        .and_then(|config| config.parent().and_then(|dir| fs::canonicalize(dir).ok()));
+        .map(|config| config::checkout(&config));
     let checks = history::checks(history::read_recent(&state_dir));
     let usual = Usual::of(&checks);
     let recent = here.as_deref().map_or_else(Vec::new, |here| {
@@ -72,7 +66,7 @@ pub fn run(args: Args) -> Result<i32> {
         "capacity {} ({}): {} in use\n",
         machine.capacity,
         machine.capacity_source,
-        snapshot.used(),
+        queue::cores_in_use(&snapshot.jobs),
     );
     for (name, used, capacity) in resources_in_use(&snapshot.jobs, &machine) {
         out += &match capacity {
@@ -179,7 +173,7 @@ fn load_line() -> String {
         return format!("load average {load:.1} over the last minute\n");
     };
     let mut line = format!("load average {load:.1} over the last minute, on {cores} cores");
-    if load > cores as f64 {
+    if load > f64::from(cores) {
         line += ": more than the cores, often from work outside the queue or tasks that \
                  use more cores than their weight (see `loadmaster report`); on Linux, \
                  processes waiting for disks count too";
@@ -193,8 +187,7 @@ fn resources_in_use<'j>(
     jobs: &'j [Job],
     machine: &MachineConfig,
 ) -> Vec<(&'j str, u64, Option<u32>)> {
-    let mut resources: std::collections::BTreeMap<&str, (u64, Option<u32>)> =
-        std::collections::BTreeMap::new();
+    let mut resources: BTreeMap<&str, (u64, Option<u32>)> = BTreeMap::new();
     for job in jobs {
         for u in &job.uses {
             let entry = resources
@@ -216,7 +209,7 @@ fn resources_in_use<'j>(
 /// running job whose loadmaster is gone is orphaned while its task's command
 /// runs, and lingering once that exited and processes it left in its group
 /// hold the slot.
-pub fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
+pub fn shown_state(job: &Job) -> (&'static str, Option<u64>) {
     match job.state {
         JobState::Running if job.is_orphaned() => {
             // Handed over to its task's group, it got there then; when a
@@ -237,17 +230,21 @@ pub fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
 /// jobs its line refers to: those ahead of it that have not started, and
 /// those its wait names (what holds what it waits for, the job ahead it would
 /// not fit beside, the jobs whose records set its limits).
-fn in_their_way(jobs: &[Job], explained: &[Decision], here: &Path) -> Vec<JobId> {
-    let mut ids: Vec<JobId> = Vec::new();
+fn in_their_way(
+    jobs: &[Job],
+    explained: &BTreeMap<JobId, Admission>,
+    here: &Path,
+) -> BTreeSet<JobId> {
+    let mut ids = BTreeSet::new();
     for (at, job) in jobs.iter().enumerate() {
         if job.checkout != here {
             continue;
         }
-        ids.push(job.id);
+        ids.insert(job.id);
         if job.state != JobState::Waiting || job.measure_only {
             continue;
         }
-        if let Some(Admission::Waiting(wait)) = decision_of(job, explained).map(|d| &d.admission) {
+        if let Some(Admission::Waiting(wait)) = explained.get(&job.id) {
             ids.extend(
                 jobs[..at]
                     .iter()
@@ -258,10 +255,6 @@ fn in_their_way(jobs: &[Job], explained: &[Decision], here: &Path) -> Vec<JobId>
         }
     }
     ids
-}
-
-fn decision_of<'d>(job: &Job, explained: &'d [Decision]) -> Option<&'d Decision> {
-    explained.iter().find(|decision| decision.id == job.id)
 }
 
 /// "1 job", "3 jobs".
@@ -296,12 +289,11 @@ fn states(jobs: &[&Job]) -> String {
 /// the others are listed for being in their way.
 fn job_lines(
     jobs: &[&Job],
-    explained: &[Decision],
+    explained: &BTreeMap<JobId, Admission>,
     here: Option<&Path>,
     usual: &Usual,
     only_here_why: bool,
 ) -> String {
-    let now = SystemTime::now();
     let mut out = String::new();
     for &job in jobs {
         let (state, at) = shown_state(job);
@@ -327,13 +319,13 @@ fn job_lines(
                 .collect();
             line += &format!(", using {}", uses.join(" and "));
         }
-        if let Some(since) = at.and_then(|t| now.duration_since(t).ok()) {
-            line += &format!(", for {}", format_duration(since));
+        if let Some(at) = at {
+            line += &format!(", for {}", format_since(at));
         }
         if job.state == JobState::Running
-            && let Some(usual) = usual.of_job(job)
+            && let Some(usual) = usual.run_time(job)
         {
-            line += &format!(" (usually {})", format_duration(usual.median));
+            line += &format!(" (usually {})", format_ms(usual.median_ms));
         }
         let ours = here == Some(job.checkout.as_path());
         line += &match (ours, job.dir == job.checkout) {
@@ -346,7 +338,6 @@ fn job_lines(
             out += "\n";
             continue;
         }
-        let decision = decision_of(job, explained);
         let why = match state {
             "lingering" => job.child.map(|group| {
                 format!(
@@ -362,28 +353,21 @@ fn job_lines(
                     .to_owned(),
             ),
             "parked" => {
-                let left = job
-                    .parked_at
-                    .and_then(|at| (at + PARK_TTL).duration_since(now).ok())
-                    .unwrap_or_default();
+                let until = job.parked_at.unwrap_or_default() + PARK_TTL;
                 Some(format!(
                     "gave up waiting; its place is kept {} more for a re-run of the same \
                      command from there",
-                    format_duration(left)
+                    format_ms(until.saturating_sub(time::now()))
                 ))
             }
             "waiting" if job.measure_only => None,
-            "waiting" => decision.map(|d| match (&d.admission, d.cores) {
-                (Admission::Admitted, Some(cores)) if cores < job.weight => {
+            "waiting" => explained.get(&job.id).map(|admission| match admission {
+                Admission::Admitted { cores } if *cores < job.weight => {
                     format!("about to start, with {cores} of its {} cores", job.weight)
                 }
-                (Admission::Admitted, _) => "about to start".to_owned(),
-                (Admission::Waiting(wait), _) => {
-                    format!(
-                        "{}; waits for {}",
-                        format_ahead(wait.ahead),
-                        wait.waits_for_by_name()
-                    )
+                Admission::Admitted { .. } => "about to start".to_owned(),
+                Admission::Waiting(wait) => {
+                    format!("{}; waits for {wait}", format_ahead(wait.ahead))
                 }
             }),
             _ => None,
@@ -403,13 +387,12 @@ fn recent_lines(recent: &[&Record]) -> String {
     if recent.is_empty() {
         return String::new();
     }
-    let now = history::unix_ms(SystemTime::now());
     let mut out = "\nended lately, from this checkout:\n".to_owned();
     for check in recent {
-        let ago = format_duration(Duration::from_millis(now.saturating_sub(check.ended_at())));
-        let ran = check.run_ms.map_or(String::new(), |ms| {
-            format!(" in {}", format_duration(Duration::from_millis(ms)))
-        });
+        let ago = format_since(check.ended_at());
+        let ran = check
+            .run_ms
+            .map_or(String::new(), |ms| format!(" in {}", format_ms(ms)));
         let code = check
             .exit_code
             .map_or(String::new(), |code| format!(" (exit {code})"));
@@ -436,14 +419,14 @@ fn result_words(result: CheckResult) -> &'static str {
 }
 
 /// How long ago a check may have ended to count as lately.
-const LATELY: Duration = Duration::from_secs(30 * 60);
+const LATELY: u64 = 30 * 60_000;
 /// At most this many checks that ended lately are shown.
 const RECENT: usize = 5;
 
 /// The checks of `checkout` that ended lately, latest first: not one that
 /// gave up and keeps its place, or resumed it.
 fn recent_checks<'c>(checks: &'c [Record], checkout: &Path, queued: &[Job]) -> Vec<&'c Record> {
-    let since = history::unix_ms(SystemTime::now() - LATELY);
+    let since = time::now() - LATELY;
     let checkout = checkout.to_string_lossy();
     let mut recent: Vec<&Record> = checks
         .iter()
@@ -452,7 +435,7 @@ fn recent_checks<'c>(checks: &'c [Record], checkout: &Path, queued: &[Job]) -> V
             // A job ID can come back in a queue made anew.
             !queued
                 .iter()
-                .any(|job| (job.id, history::unix_ms(job.enqueued_at)) == (c.job, c.queued_at))
+                .any(|job| (job.id, job.enqueued_at) == (c.job, c.queued_at))
         })
         .collect();
     recent.sort_by_key(|c| std::cmp::Reverse(c.ended_at()));

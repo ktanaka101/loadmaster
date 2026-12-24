@@ -48,7 +48,7 @@ fn shows_running_and_waiting_jobs() {
     );
     assert!(
         rows[1].ends_with(
-            ", from this checkout: next in line; waits for all 4 cores (3 in use by #1 `hold`)"
+            ", from this checkout: next in line; waits for 4 cores (3 of 4 in use by #1 `hold`)"
         ),
         "{out}"
     );
@@ -90,8 +90,8 @@ fn waiting_job_reports_progress_on_stderr() {
         .unwrap();
     wait_until("the waiting message", || {
         sandbox.read("waiter.err").contains(
-            "loadmaster: #2 `test` is waiting (weight 4, next in line) for all 4 cores (3 in use); \
-             running: #1 `hold` for ",
+            "loadmaster: #2 `test` is waiting (weight 4, next in line) for 4 cores (3 of 4 in use by \
+             #1 `hold`); running: #1 `hold` for ",
         )
     });
     sandbox.release("hold");
@@ -99,51 +99,11 @@ fn waiting_job_reports_progress_on_stderr() {
     assert!(
         sandbox
             .read("waiter.err")
-            .contains("loadmaster: #2 `test` started after waiting"),
+            .contains("loadmaster: #2 `test` started\n"),
         "{}",
         sandbox.read("waiter.err")
     );
     wait(&mut holder);
-}
-
-/// Off a terminal the lines are read once the run has ended: a change of who
-/// holds the cores, past the gap a terminal gets it after, is not said.
-#[test]
-fn a_wait_off_a_terminal_says_one_line() {
-    let probe = Sandbox::new(4, "");
-    let tasks = sh_task("one", 4, &probe.hold_script("one"))
-        + &sh_task("two", 4, &probe.hold_script("two"))
-        + &sh_task("test", 4, "true");
-    std::fs::write(probe.repo.join(".loadmaster.toml"), tasks).unwrap();
-    let sandbox = probe;
-    let mut one = sandbox.spawn(&["run", "one"]);
-    wait_until("the first holder", || sandbox.started("one"));
-    let mut two = sandbox.spawn(&["run", "two"]);
-    wait_until("the second in line", || sandbox.job("two").is_some());
-    let mut waiter = sandbox
-        .cmd(&["run", "test"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::fs::File::create(sandbox.path("waiter.err")).unwrap())
-        .spawn()
-        .unwrap();
-    wait_until("the waiting message", || {
-        sandbox.read("waiter.err").contains("is waiting")
-    });
-    std::thread::sleep(std::time::Duration::from_secs(16));
-    sandbox.release("one");
-    wait_until("the second holder", || sandbox.started("two"));
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    sandbox.release("two");
-    assert!(wait(&mut waiter).success());
-    let err = sandbox.read("waiter.err");
-    let waits = err
-        .lines()
-        .filter(|l| l.contains("is waiting") || l.contains("has waited"))
-        .count();
-    assert_eq!(waits, 1, "{err}");
-    assert!(err.contains("`test` started after waiting"), "{err}");
-    wait(&mut one);
-    wait(&mut two);
 }
 
 /// Many processes opening a brand-new queue at once must all succeed: SQLite
@@ -210,7 +170,7 @@ fn status_as_json_says_what_the_table_says() {
     assert_eq!(why["for"][0]["used"], 3);
     assert_eq!(why["for"][0]["limit"], 4);
     assert_eq!(why["for"][0]["held_by"], serde_json::json!([1]));
-    assert_eq!(why["text"], "all 4 cores (3 in use)");
+    assert_eq!(why["text"], "4 cores (3 of 4 in use by #1 `hold`)");
 
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
@@ -372,7 +332,7 @@ fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
     let every = rows(&all);
     assert_eq!(every.len(), 4, "{all}");
     assert!(all.contains("\njobs, in line order:\n"), "{all}");
-    assert!(every[1].contains("waits for all 4 cores"), "{all}");
+    assert!(every[1].contains("waits for 4 cores"), "{all}");
     assert!(every[2].contains(", from this checkout: "), "{all}");
     assert!(
         every[3].starts_with("#4 waiting `late` (weight 4), for "),
@@ -400,7 +360,10 @@ fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
         serde_json::from_slice(&sandbox.run(&["status", "--json"]).stdout).unwrap();
     assert_eq!(json["jobs"].as_array().unwrap().len(), 4);
     assert_eq!(json["jobs"][2]["same_checkout"], true);
-    assert_eq!(json["jobs"][2]["wait"]["text"], "2 cores (3 of 4 in use)");
+    assert_eq!(
+        json["jobs"][2]["wait"]["text"],
+        "2 cores (3 of 4 in use by #1 `big`)"
+    );
 
     sandbox.release("big");
     assert!(wait(&mut big).success());

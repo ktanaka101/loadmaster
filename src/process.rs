@@ -516,10 +516,10 @@ compile_error!("loadmaster supports macOS and Linux only");
 /// The CPUs online in the whole system, which is what the load average is
 /// measured against (`available_parallelism` counts only those this process
 /// may use, which a container can limit).
-pub fn online_cpus() -> Option<usize> {
+pub fn online_cpus() -> Option<u32> {
     // SAFETY: sysconf has no memory-safety preconditions.
     let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-    usize::try_from(n).ok().filter(|&n| n > 0)
+    u32::try_from(n).ok().filter(|&n| n > 0)
 }
 
 /// The system's 1-minute load average, if the OS reports one.
@@ -878,7 +878,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
             let to = cpu_ticks().unwrap();
             let ticks = to.total - from.total;
-            assert!(ticks >= u64::from(cores as u32) * 10, "{ticks} ticks");
+            assert!(ticks >= u64::from(cores) * 10, "{ticks} ticks");
         }
     }
 

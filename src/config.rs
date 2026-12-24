@@ -193,6 +193,10 @@ impl RepoConfig {
         self.path.parent().unwrap_or(Path::new("/"))
     }
 
+    pub fn checkout(&self) -> PathBuf {
+        checkout(&self.path)
+    }
+
     pub fn task(&self, name: &str) -> Result<&Task> {
         self.tasks.get(name).ok_or_else(|| Error::UnknownTask {
             name: name.to_owned(),
@@ -358,6 +362,17 @@ impl Task {
     }
 }
 
+pub fn current_dir() -> Result<PathBuf> {
+    std::env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))
+}
+
+/// The checkout that the `.loadmaster.toml` at `config` is of: its directory,
+/// resolved, so that every path to it is the same checkout.
+pub fn checkout(config: &Path) -> PathBuf {
+    let dir = config.parent().unwrap_or(Path::new("/"));
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
+}
+
 /// What a checkout's tasks are one workload with: its repository's git
 /// directory (the main one, which every worktree of it shares) and the
 /// place of its `.loadmaster.toml` in the worktree, as
@@ -463,6 +478,21 @@ fn yes() -> bool {
     true
 }
 
+impl Default for MachineConfig {
+    /// What an empty file means.
+    fn default() -> MachineConfig {
+        let cores = std::thread::available_parallelism()
+            .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+        MachineConfig {
+            capacity: cores.saturating_sub(RESERVED_CORES).max(1),
+            capacity_source: CapacitySource::Default { cores },
+            measure_only: false,
+            adapt_to_outside_cpu: true,
+            resources: BTreeMap::new(),
+        }
+    }
+}
+
 impl MachineConfig {
     /// Loads the machine config from its standard location. A file named by
     /// LOADMASTER_CONFIG must exist: a typo there would otherwise give this
@@ -505,17 +535,11 @@ impl MachineConfig {
                 "resource `{name}`: capacity must be at least 1"
             )));
         }
+        let defaults = MachineConfig::default();
         let (capacity, capacity_source) = match file.capacity {
             Some(0) => return Err(invalid("capacity must be at least 1".to_owned())),
             Some(capacity) => (capacity, CapacitySource::File(path.to_owned())),
-            None => {
-                let cores = std::thread::available_parallelism()
-                    .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
-                (
-                    cores.saturating_sub(RESERVED_CORES).max(1),
-                    CapacitySource::Default { cores },
-                )
-            }
+            None => (defaults.capacity, defaults.capacity_source),
         };
         Ok(MachineConfig {
             capacity,

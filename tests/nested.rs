@@ -136,7 +136,7 @@ fn a_nested_run_must_fit_in_the_slot_it_runs_in() {
     assert_eq!(too_heavy.status.code(), Some(125));
     let err = stderr(&too_heavy);
     assert!(
-        err.contains("`heavy` has weight 4, more than the 2 of job #"),
+        err.contains("`heavy` needs 4 cores, more than the 2 that job #1 `small-outer`"),
         "{err}"
     );
     assert!(
@@ -179,11 +179,8 @@ fn a_nested_run_must_be_stopped_as_its_holder_is() {
     assert_eq!(refused.status.code(), Some(125));
     let err = stderr(&refused);
     assert!(
-        err.contains("`e2e` stops on SIGINT, but job #")
-            && err.contains(
-                "(`term-outer`) that it would run in is stopped with SIGTERM: set \
-                 `stop_signal = \"SIGINT\"` for `term-outer`, or run `e2e` on its own"
-            ),
+        err.contains("`e2e` stops on SIGINT, but job #1 `term-outer`")
+            && err.contains("is stopped with SIGTERM: set `stop_signal = \"SIGINT\"` for"),
         "{err}"
     );
     for fits in ["int-outer", "int-for-default"] {

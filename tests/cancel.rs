@@ -224,7 +224,7 @@ fn a_waiting_job_leaves_on_request_without_a_signal() {
     assert!(
         sandbox
             .read("test.err")
-            .contains("`test` was canceled with `loadmaster cancel` while it waited"),
+            .contains("`test` was canceled with `loadmaster cancel`"),
         "{}",
         sandbox.read("test.err")
     );

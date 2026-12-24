@@ -104,15 +104,9 @@ fn a_scenario_is_judged_as_the_queue_it_was_captured_from() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let out = stdout(&output);
     assert!(out.contains("#1 `hold` holds 3 cores\n"), "{out}");
-    let waits = "waits for all 4 cores (3 in use)";
-    assert!(out.contains(&format!("#2 `e2e` {waits}\n")), "{out}");
-    assert!(status.contains("#2 waiting `e2e` "), "{status}");
-    // `status` may not list every running job, so it names those that use
-    // the cores too.
-    assert!(
-        status.contains("next in line; waits for all 4 cores (3 in use by #1 `hold`)\n"),
-        "{status}"
-    );
+    let waits = "waits for 4 cores (3 of 4 in use by #1 `hold`)\n";
+    assert!(out.contains(&format!("#2 `e2e` {waits}")), "{out}");
+    assert!(status.contains(waits), "{status}");
 }
 
 #[test]

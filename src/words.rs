@@ -61,7 +61,29 @@ pub fn print(text: &str) {
     let _ = io::stdout().lock().write_all(text.as_bytes());
 }
 
-pub fn format_ahead(ahead: u32) -> String {
+/// "a", "a and b", "a, b and c".
+pub fn join_and(parts: impl IntoIterator<Item = String>) -> String {
+    let mut parts: Vec<String> = parts.into_iter().collect();
+    match parts.pop() {
+        None => String::new(),
+        Some(last) if parts.is_empty() => last,
+        Some(last) => format!("{} and {last}", parts.join(", ")),
+    }
+}
+
+/// "a, b, c and 2 more".
+pub fn join_few(parts: impl IntoIterator<Item = String>) -> String {
+    const SHOWN: usize = 3;
+    let mut parts = parts.into_iter();
+    let mut shown: Vec<String> = parts.by_ref().take(SHOWN).collect();
+    let more = parts.count();
+    if more > 0 {
+        shown.push(format!("{more} more"));
+    }
+    join_and(shown)
+}
+
+pub fn format_ahead(ahead: usize) -> String {
     match ahead {
         0 => "next in line".to_owned(),
         1 => "1 job ahead".to_owned(),
@@ -69,20 +91,15 @@ pub fn format_ahead(ahead: u32) -> String {
     }
 }
 
-pub fn display_command(cmd: &[String], args: &[String]) -> String {
-    cmd.iter()
-        .chain(args)
-        .map(|arg| {
-            let plain = !arg.is_empty()
-                && arg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c));
-            if plain {
-                arg.clone()
-            } else {
-                format!("'{}'", arg.replace('\'', r"'\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// As one could type it in a shell.
+pub fn display_command(words: &[String]) -> String {
+    let quoted = words.iter().map(|word| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
+        if !word.is_empty() && word.chars().all(plain) {
+            word.clone()
+        } else {
+            format!("'{}'", word.replace('\'', r"'\''"))
+        }
+    });
+    quoted.collect::<Vec<_>>().join(" ")
 }

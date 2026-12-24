@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::queue::PARK_TTL;
+use crate::queue::{Job, PARK_TTL};
 
 /// Enough of the log's end for the usual run times and the latest checks.
 const RECENT_BYTES: u64 = 4 << 20;
@@ -108,6 +107,41 @@ pub enum CheckResult {
 }
 
 impl Record {
+    /// Of a run of `job`, as far as the queue knows it.
+    pub fn of(job: &Job) -> Record {
+        Record {
+            job: job.id,
+            task: job.task.clone(),
+            weight: job.weight,
+            capacity: job.capacity,
+            measure_only: job.measure_only,
+            dir: job.dir.to_string_lossy().into_owned(),
+            checkout: job.checkout.to_string_lossy().into_owned(),
+            workload: crate::config::workload(&job.checkout),
+            args: job.args.clone(),
+            queued_at: job.enqueued_at,
+            granted: job.granted.filter(|&granted| granted < job.weight),
+            min_weight: Some(job.min_weight).filter(|&least| least < job.weight),
+            uses: job
+                .uses
+                .iter()
+                .map(|u| (u.name.clone(), u.amount))
+                .collect(),
+            limits: job
+                .uses
+                .iter()
+                .map(|u| {
+                    let limit = Limit {
+                        capacity: u.capacity,
+                        per_checkout: u.per_checkout,
+                    };
+                    (u.name.clone(), limit)
+                })
+                .collect(),
+            ..Record::default()
+        }
+    }
+
     pub fn result(&self) -> CheckResult {
         match self.outcome {
             Outcome::Exited if self.signal.is_some() => CheckResult::Killed,
@@ -139,9 +173,9 @@ impl Record {
     /// Whether it took up the place in line that `earlier` gave up.
     fn resumes(&self, earlier: &Record) -> bool {
         // Parking and getting in line again can both wait for the database.
-        const SLACK: Duration = Duration::from_secs(120);
+        const SLACK: u64 = 120_000;
         (&self.dir, &self.task, &self.args) == (&earlier.dir, &earlier.task, &earlier.args)
-            && self.queued_at <= earlier.ended_at() + millis(PARK_TTL + SLACK)
+            && self.queued_at <= earlier.ended_at() + PARK_TTL + SLACK
     }
 }
 
@@ -234,14 +268,6 @@ fn parse(bytes: &[u8]) -> (Vec<Record>, usize) {
         }
     }
     (records, unreadable)
-}
-
-pub fn millis(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
-pub fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, millis)
 }
 
 #[cfg(test)]

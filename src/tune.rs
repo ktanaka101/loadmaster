@@ -24,26 +24,24 @@
 //!   keeps what it recorded, and is replayed beside them.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::{Error, Result};
 use crate::history::{self, CheckResult, Record};
-use crate::queue::{self, Admission, Job, JobId, JobState, Use};
-use crate::report::{self, format_duration, percentile};
+use crate::queue::{self, Job, JobId, JobState, Use};
+use crate::report::percentile;
+use crate::time::{format_ms, format_time, parse_time};
 use crate::words::{print, tilde};
 
 #[derive(clap::Args)]
 pub struct Args {
     /// Only checks that got in line from this time on, as for `report`
-    #[arg(long, value_name = "TIME", value_parser = report::parse_time)]
-    since: Option<report::Time>,
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    since: Option<u64>,
     /// Only checks that got in line before this time, as for `report`
-    #[arg(long, value_name = "TIME", value_parser = report::parse_time)]
-    until: Option<report::Time>,
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    until: Option<u64>,
     /// Also replay a change of your own: TASK.weight=N or TASK.min_weight=N
     /// (or `none`); can be repeated, the changes taken together
     #[arg(long, value_name = "TASK.KEY=VALUE")]
@@ -243,38 +241,25 @@ fn admit(
         .iter()
         .map(|&(rank, granted)| job(rank, &checks[order[rank]], set[rank], granted, capacity))
         .collect();
-    queue::explain(&jobs, None)
+    queue::starting(&jobs, None)
         .into_iter()
-        .filter_map(|decision| {
-            let rank = usize::try_from(decision.id - 1).ok()?;
-            let starts = waiting.contains(&rank) && decision.admission == Admission::Admitted;
-            starts.then(|| (rank, decision.cores.unwrap_or(set[rank].weight)))
-        })
+        .map(|(id, cores)| (id as usize - 1, cores))
         .collect()
 }
 
 /// The job a check is in the replay's line.
 fn job(rank: usize, a: &Record, s: TaskSetting, granted: Option<u32>, capacity: u32) -> Job {
-    let checkout = PathBuf::from(&a.checkout);
     Job {
         id: rank as JobId + 1,
-        task: a.task.clone(),
         weight: s.weight,
+        min_weight: s.min_weight.unwrap_or(s.weight),
         state: if granted.is_some() {
             JobState::Running
         } else {
             JobState::Waiting
         },
-        dir: checkout.clone(),
-        args: Vec::new(),
-        command: String::new(),
-        owner: None,
-        child: None,
-        enqueued_at: UNIX_EPOCH,
-        parked_at: None,
-        started_at: None,
+        granted,
         capacity,
-        measure_only: false,
         uses: a
             .uses
             .iter()
@@ -288,12 +273,8 @@ fn job(rank: usize, a: &Record, s: TaskSetting, granted: Option<u32>, capacity: 
                 }
             })
             .collect(),
-        checkout,
-        adapt_cpu: false,
-        stop_signal: libc::SIGTERM,
-        granted,
-        state_since: None,
-        min_weight: s.min_weight.unwrap_or(s.weight),
+        checkout: PathBuf::from(&a.checkout),
+        ..Job::default()
     }
 }
 
@@ -318,7 +299,7 @@ pub fn measured_weight(
     if busy.len() < LEAST_RUNS {
         return None;
     }
-    let p90 = report::percentile(&busy, 0.9)?;
+    let p90 = percentile(&busy, 0.9)?;
     let weight = (p90.ceil() as u32).clamp(1, capacity);
     Some((weight, p90, busy.len()))
 }
@@ -327,20 +308,16 @@ pub fn measured_weight(
 const LEAST_CHECKS: usize = 20;
 
 pub fn run(args: Args) -> Result<i32> {
-    let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
-    let repo = RepoConfig::discover(&cwd)?;
+    let repo = RepoConfig::discover(&config::current_dir()?)?;
     let machine = MachineConfig::load()?;
     let capacity = machine.capacity;
     // The repository's, which all its worktrees share.
-    let checkout = fs::canonicalize(repo.dir()).unwrap_or_else(|_| repo.dir().to_owned());
-    let workload = config::workload(&checkout);
+    let workload = config::workload(&repo.checkout());
     let (records, _) = history::read(&config::state_dir()?)?;
-    let now = history::unix_ms(SystemTime::now());
-    let since = args.since.map(|t| t.at(now));
-    let until = args.until.map(|t| t.at(now));
     let checks: Vec<Record> = history::checks(records)
         .into_iter()
-        .filter(|c| since.is_none_or(|s| c.queued_at >= s) && until.is_none_or(|u| c.queued_at < u))
+        .filter(|c| args.since.is_none_or(|since| c.queued_at >= since))
+        .filter(|c| args.until.is_none_or(|until| c.queued_at < until))
         .filter(|c| c.run_ms.is_some())
         .collect();
     let ours = checks.iter().filter(|c| c.workload == workload).count();
@@ -453,19 +430,15 @@ pub fn run(args: Args) -> Result<i32> {
         return Ok(0);
     }
 
-    let d = |ms: Option<u64>| {
-        ms.map_or("-".to_owned(), |ms| {
-            format_duration(Duration::from_millis(ms))
-        })
-    };
+    let d = |ms: Option<u64>| ms.map_or("-".to_owned(), format_ms);
     let mut out = format!(
         "loadmaster tune: what other settings of {} would have done to the {} checks of this \
          machine that ran from {} to {} ({ours} of them of this repository, from any of its \
          worktrees), replayed through the admission rule itself on {capacity} cores.\n\n",
         tilde(repo.path()),
         checks.len(),
-        report::format_time(first),
-        report::format_time(last),
+        format_time(first),
+        format_time(last),
     );
     let mut rows = vec![
         [

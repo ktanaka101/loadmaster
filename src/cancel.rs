@@ -1,17 +1,18 @@
 //! `loadmaster cancel` and `loadmaster clean`.
 
+use std::collections::BTreeSet;
 use std::env;
-use std::fs;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use crate::config::{RepoConfig, Task};
+use crate::config::{self, RepoConfig};
 use crate::error::{Error, Result};
+use crate::history::{Outcome, Record};
 use crate::process::ProcessId;
-use crate::queue::{self, Canceled, Job, JobId, JobState};
-use crate::report::format_duration;
+use crate::queue::{self, Job, JobId, JobState};
 use crate::run::POLL_INTERVAL;
 use crate::runner::HELD_ENV;
+use crate::time::{self, format_since};
 use crate::words::{print, say};
 
 #[derive(clap::Args)]
@@ -36,7 +37,7 @@ pub struct Args {
 
 pub fn clean() -> Result<i32> {
     let (_, queue) = queue::open()?;
-    let reaped = queue.reap()?;
+    let reaped = queue.snapshot()?.reaped;
     let mut out = String::new();
     if reaped.is_empty() {
         out += "nothing to reclaim\n";
@@ -59,42 +60,22 @@ pub fn clean() -> Result<i32> {
 /// After this long, `cancel` says which jobs are still stopping.
 const CANCEL_HINT_AFTER: Duration = Duration::from_secs(10);
 
-/// The signal a cancel request stands for: the task's stop signal, or
-/// SIGKILL.
-pub fn cancel_signal(kill: bool, task: &Task) -> i32 {
-    if kill {
-        libc::SIGKILL
-    } else {
-        task.stop_signal
-    }
-}
-
 pub fn run(args: Args) -> Result<i32> {
     let (_, queue) = queue::open()?;
     // The job this runs in, if any: canceling it would end this command.
     let own = env::var(HELD_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<JobId>().ok());
-    let ids: Vec<JobId> = if args.here {
-        let cwd =
-            env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
-        let config = RepoConfig::locate(&cwd)?;
-        let here = config.parent().and_then(|dir| fs::canonicalize(dir).ok());
-        queue
-            .snapshot()?
-            .jobs
-            .into_iter()
-            .filter(|job| here.as_ref() == Some(&job.checkout))
+    // Each once: a second SIGTERM would reach the task again.
+    let ids: BTreeSet<JobId> = if args.here {
+        let config = RepoConfig::locate(&config::current_dir()?)?;
+        let here = config::checkout(&config);
+        let jobs = queue.snapshot()?.jobs.into_iter();
+        jobs.filter(|job| job.checkout == here)
             .map(|job| job.id)
             .collect()
     } else {
-        // Each once: a second SIGTERM would reach the task again.
-        let mut named = std::collections::BTreeSet::new();
-        args.ids
-            .iter()
-            .copied()
-            .filter(|&id| named.insert(id))
-            .collect()
+        args.ids.iter().copied().collect()
     };
     let mut out = String::new();
     // Each job asked to stop, and what it was doing for how long.
@@ -104,26 +85,32 @@ pub fn run(args: Args) -> Result<i32> {
             say!("loadmaster: not canceling job #{id}: this command runs in it");
             continue;
         }
-        let job = match queue.cancel(id, args.kill)? {
-            Canceled::NotFound if args.here => continue,
-            Canceled::NotFound => {
+        let Some(job) = queue.stop(id, args.kill)? else {
+            if !args.here {
                 say!("loadmaster: job #{id} is not in the queue");
-                continue;
             }
-            Canceled::DroppedPlace(job) => {
+            continue;
+        };
+        let now = time::now();
+        queue.log(&Record {
+            outcome: Outcome::Canceled,
+            wait_ms: job
+                .started_at
+                .unwrap_or(now)
+                .saturating_sub(job.enqueued_at),
+            run_ms: job.started_at.map(|at| now.saturating_sub(at)),
+            ..Record::of(&job)
+        });
+        let what = match (job.state, job.started_at) {
+            (JobState::Parked, _) => {
                 out += &format!("dropped the kept place of #{id} `{}`\n", job.task);
                 continue;
             }
-            Canceled::Requested(job) | Canceled::Signaled(job) => job,
+            (JobState::Running, Some(at)) => format!("running for {}", format_since(at)),
+            (JobState::Running, None) => "running".to_owned(),
+            (JobState::Waiting, _) => format!("waiting for {}", format_since(job.enqueued_at)),
         };
-        let (what, since) = match job.state {
-            JobState::Running => ("running", job.started_at),
-            _ => ("waiting", Some(job.enqueued_at)),
-        };
-        let duration = since
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map_or(String::new(), |d| format!(" for {}", format_duration(d)));
-        stopping.push((job, format!("{what}{duration}")));
+        stopping.push((job, what));
     }
     if stopping.is_empty() && out.is_empty() {
         print("no jobs to cancel\n");

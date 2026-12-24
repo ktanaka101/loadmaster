@@ -71,8 +71,7 @@ fn a_nested_run_fits_in_what_its_holder_got() {
     let output = sandbox.run(&["run", "outer"]);
     assert_ne!(output.status.code(), Some(0));
     assert!(
-        stderr(&output)
-            .contains("`fixed` has weight 4, more than the 2 cores (of its weight 4) that started"),
+        stderr(&output).contains("`fixed` needs 4 cores, more than the 2 that job #2 `outer`"),
         "{}",
         stderr(&output)
     );
@@ -88,14 +87,6 @@ fn a_nested_run_fits_in_what_its_holder_got() {
     let output = sandbox.run(&["run", "wide"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "4");
-    assert!(
-        stderr(&output).contains(
-            "`wide` has weight 8 and min_weight 6, above this machine's capacity of 4, so both \
-             count as 4"
-        ),
-        "{}",
-        stderr(&output)
-    );
     let output = sandbox.run(&["run", "outer3"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "4");

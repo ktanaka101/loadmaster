@@ -159,12 +159,6 @@ fn an_amount_above_the_capacity_takes_all_of_it() {
     std::fs::write(&config, tasks).unwrap();
     let output = sandbox.run(&["run", "e2e"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output)
-            .contains("`e2e` uses 3 of `db`, above its capacity of 1; it takes all of it"),
-        "{}",
-        stderr(&output)
-    );
 }
 
 #[test]

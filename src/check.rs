@@ -4,17 +4,15 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
-use crate::config::{MachineConfig, RepoConfig, Task};
+use crate::config::{self, MachineConfig, RepoConfig, Task};
 use crate::error::{Error, Result};
 use crate::json;
-use crate::queue::{self, Admission, Job, JobId, JobState, Use};
-use crate::words::print;
+use crate::queue::{self, Admission, Job, JobId, JobState};
+use crate::words::{join_and, print, who};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -33,8 +31,7 @@ pub fn run(args: Args) -> Result<i32> {
 }
 
 fn check() -> Result<i32> {
-    let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
-    let repo = RepoConfig::discover(&cwd)?;
+    let repo = RepoConfig::discover(&config::current_dir()?)?;
     let machine = MachineConfig::load()?;
     print(&render(&repo, &machine));
     Ok(0)
@@ -63,16 +60,10 @@ fn check_scenario(path: &Path) -> Result<i32> {
     };
     let explained = queue::explain(&jobs, outside);
     for job in &jobs {
-        let who = format!("#{} `{}`", job.id, job.task);
+        let who = who(job.id, &job.task);
         let cores = |n: u32| format!("{n} core{}", if n == 1 { "" } else { "s" });
-        let decision = explained.iter().find(|decision| decision.id == job.id);
-        let start = decision
-            .and_then(|decision| decision.cores)
-            .or(job.granted)
-            .unwrap_or(job.most());
-        let decision = decision.map(|decision| &decision.admission);
-        out += &match (job.state, decision) {
-            (JobState::Running, _) => format!("{who} holds {}\n", cores(start)),
+        out += &match (job.state, explained.get(&job.id)) {
+            (JobState::Running, _) => format!("{who} holds {}\n", cores(job.cores())),
             // It starts at once, whatever the line and the capacity.
             (JobState::Waiting, _) if job.measure_only => format!(
                 "{who} is measure-only: it starts at once with {}\n",
@@ -82,21 +73,18 @@ fn check_scenario(path: &Path) -> Result<i32> {
                 "{who} is parked and measure-only: resumed, it starts at once with {}\n",
                 cores(job.most())
             ),
-            (JobState::Parked, Some(Admission::Admitted)) => {
-                format!(
-                    "{who} is parked; resumed now, it would start with {}\n",
-                    cores(start)
-                )
-            }
-            (JobState::Parked, Some(Admission::Waiting(wait))) => format!(
-                "{who} is parked; resumed now, it would wait for {}\n",
-                wait.waits_for()
+            (JobState::Parked, Some(Admission::Admitted { cores: n })) => format!(
+                "{who} is parked; resumed now, it would start with {}\n",
+                cores(*n)
             ),
-            (_, Some(Admission::Admitted)) => {
-                format!("{who} starts now with {}\n", cores(start))
+            (JobState::Parked, Some(Admission::Waiting(wait))) => {
+                format!("{who} is parked; resumed now, it would wait for {wait}\n")
             }
-            (_, Some(Admission::Waiting(wait))) => {
-                format!("{who} waits for {}\n", wait.waits_for())
+            (JobState::Waiting, Some(Admission::Admitted { cores: n })) => {
+                format!("{who} starts now with {}\n", cores(*n))
+            }
+            (JobState::Waiting, Some(Admission::Waiting(wait))) => {
+                format!("{who} waits for {wait}\n")
             }
             (_, None) => String::new(),
         };
@@ -118,7 +106,7 @@ pub fn render(repo: &RepoConfig, machine: &MachineConfig) -> String {
     } else if !machine.adapt_to_outside_cpu {
         out += "CPU busy beyond what running jobs got: ignored (adapt_to_outside_cpu = false)\n";
     } else if let Some(cores) = crate::process::online_cpus() {
-        let spare = (cores as u64).saturating_sub(u64::from(capacity));
+        let spare = cores.saturating_sub(capacity);
         out += &format!(
             "CPU busy beyond what running jobs got: lowers what jobs start with once it is more \
              than the {spare} of {cores} cores the capacity leaves free, down to their \
@@ -291,40 +279,12 @@ fn kept_out_while_waiting(repo: &RepoConfig, machine: &MachineConfig) -> Vec<Str
             .copied()
             .or(repo.resource(name)?.capacity)
     };
-    let job = |id: JobId, task: &Task, state: JobState, checkout: &str| {
-        let weight = task.weight.min(capacity);
-        Job {
-            id,
-            task: task.name.clone(),
-            weight,
-            state,
-            dir: PathBuf::from(checkout),
-            args: Vec::new(),
-            command: String::new(),
-            owner: None,
-            child: None,
-            enqueued_at: UNIX_EPOCH,
-            parked_at: None,
-            started_at: None,
-            capacity,
-            measure_only: false,
-            uses: task
-                .uses
-                .iter()
-                .map(|(name, &amount)| Use {
-                    name: name.clone(),
-                    amount,
-                    capacity: limit_of(name),
-                    per_checkout: repo.resource(name).and_then(|r| r.per_checkout),
-                })
-                .collect(),
-            checkout: PathBuf::from(checkout),
-            adapt_cpu: false,
-            stop_signal: libc::SIGTERM,
-            granted: (state == JobState::Running).then_some(weight),
-            state_since: None,
-            min_weight: task.min_weight.unwrap_or(weight).min(weight),
-        }
+    let job = |id: JobId, task: &Task, state: JobState, checkout: &str| Job {
+        id,
+        state,
+        checkout: PathBuf::from(checkout),
+        adapt_cpu: false,
+        ..Job::of(task, repo, machine)
     };
     // In u64: sums of u32 amounts cannot overflow it.
     let amount = |task: &Task, name: &str| u64::from(task.uses.get(name).copied().unwrap_or(0));
@@ -370,7 +330,8 @@ fn kept_out_while_waiting(repo: &RepoConfig, machine: &MachineConfig) -> Vec<Str
                             ],
                             None => vec![h.clone(), t],
                         };
-                        queue::would_start(&jobs)
+                        let decided = queue::decide(&jobs, 3, None);
+                        matches!(decided, Some(Admission::Admitted { .. }))
                     };
                     // Kept out by its weight: it starts beside the holder,
                     // and beside the waiting run's start if that took one
@@ -425,14 +386,6 @@ fn kept_out_while_waiting(repo: &RepoConfig, machine: &MachineConfig) -> Vec<Str
         }
     }
     warnings
-}
-
-fn join_and(mut parts: Vec<String>) -> String {
-    match parts.pop() {
-        None => String::new(),
-        Some(last) if parts.is_empty() => last,
-        Some(last) => format!("{} and {last}", parts.join(", ")),
-    }
 }
 
 fn table<const N: usize>(rows: &[[String; N]]) -> String {

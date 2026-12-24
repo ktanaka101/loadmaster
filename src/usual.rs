@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::time::Duration;
 
-use crate::config::Task;
+use serde::Serialize;
+
 use crate::history::{self, CheckResult, Record};
 use crate::queue::Job;
 
@@ -19,58 +19,35 @@ const LEAST_RUNS: usize = 3;
 /// workload, though it may share the name, and a run of one file of a
 /// suite says little about the whole suite.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Setting {
-    pub workload: String,
-    pub task: String,
-    pub weight: u32,
-    pub min_weight: Option<u32>,
-    pub uses: BTreeMap<String, u32>,
-    pub args: Vec<String>,
+struct Setting {
+    workload: String,
+    task: String,
+    weight: u32,
+    min_weight: Option<u32>,
+    uses: BTreeMap<String, u32>,
+    args: Vec<String>,
 }
 
 impl Setting {
-    pub fn of_job(job: &Job) -> Setting {
-        let least = job.least();
+    fn of(check: &Record) -> Setting {
         Setting {
-            workload: crate::config::workload(&job.checkout),
-            task: job.task.clone(),
-            weight: job.weight,
-            min_weight: (least < job.weight).then_some(least),
-            uses: job
-                .uses
-                .iter()
-                .map(|u| (u.name.clone(), u.amount))
-                .collect(),
-            args: job.args.clone(),
-        }
-    }
-
-    /// `task` of the checkout `checkout` (the resolved directory of its
-    /// `.loadmaster.toml`), run without extra arguments on a machine of
-    /// `capacity`.
-    pub fn of_task(checkout: &Path, task: &Task, capacity: u32) -> Setting {
-        let weight = task.weight.min(capacity);
-        let least = task.min_weight.unwrap_or(weight).min(weight);
-        Setting {
-            workload: crate::config::workload(checkout),
-            task: task.name.clone(),
-            weight,
-            min_weight: (least < weight).then_some(least),
-            uses: task.uses.clone(),
-            args: Vec::new(),
+            workload: check.workload.clone(),
+            task: check.task.clone(),
+            weight: check.weight,
+            min_weight: check.min_weight,
+            uses: check.uses.clone(),
+            args: check.args.clone(),
         }
     }
 }
 
-/// How long a setting's passed checks ran, and what that says it on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long the passed runs of a setting took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RunTime {
-    /// The median: what is usual, not what is left of a running one.
-    pub median: Duration,
-    /// Of how many passed runs.
+    pub median_ms: u64,
     pub runs: usize,
-    /// When the latest of them ended, in Unix milliseconds.
-    pub latest_at: u64,
+    /// When the latest of them ended.
+    pub latest_at_ms: u64,
 }
 
 /// Run times of passed checks, by setting: each setting's, sorted, and when
@@ -89,15 +66,7 @@ impl Usual {
             let (CheckResult::Passed, Some(run_ms)) = (check.result(), check.run_ms) else {
                 continue;
             };
-            let setting = Setting {
-                workload: check.workload.clone(),
-                task: check.task.clone(),
-                weight: check.weight,
-                min_weight: check.min_weight,
-                uses: check.uses.clone(),
-                args: check.args.clone(),
-            };
-            let (times, latest) = runs.entry(setting).or_default();
+            let (times, latest) = runs.entry(Setting::of(check)).or_default();
             times.push(run_ms);
             *latest = (*latest).max(check.ended_at());
         }
@@ -107,19 +76,17 @@ impl Usual {
         Usual(runs)
     }
 
-    /// The usual run time of `setting`, if it passed often enough.
-    pub fn run_time(&self, setting: &Setting) -> Option<RunTime> {
-        let (times, latest_at) = self.0.get(setting).filter(|(t, _)| t.len() >= LEAST_RUNS)?;
+    /// The usual run time of `job`, if it passed often enough.
+    pub fn run_time(&self, job: &Job) -> Option<RunTime> {
+        let (times, latest_at) = self
+            .0
+            .get(&Setting::of(&Record::of(job)))
+            .filter(|(times, _)| times.len() >= LEAST_RUNS)?;
         Some(RunTime {
-            median: Duration::from_millis(times[times.len() / 2]),
+            median_ms: times[times.len() / 2],
             runs: times.len(),
-            latest_at: *latest_at,
+            latest_at_ms: *latest_at,
         })
-    }
-
-    /// [`Usual::run_time`] of a job in the queue.
-    pub fn of_job(&self, job: &Job) -> Option<RunTime> {
-        self.run_time(&Setting::of_job(job))
     }
 }
 
@@ -142,13 +109,14 @@ mod tests {
 
     #[test]
     fn the_usual_run_time_is_the_median_of_passed_runs_of_one_setting() {
-        let setting = |weight, args: &[&str]| Setting {
-            workload: "/repo".to_owned(),
+        // A checkout that is not there is a workload of its own, by its path.
+        let job = |weight, args: &[&str]| Job {
+            checkout: "/repo".into(),
             task: "test".to_owned(),
             weight,
-            min_weight: None,
-            uses: BTreeMap::new(),
+            min_weight: weight,
             args: args.iter().map(|a| (*a).to_owned()).collect(),
+            ..Job::default()
         };
         let mut checks: Vec<Record> = [9_000, 1_000, 3_000, 5_000]
             .iter()
@@ -172,28 +140,19 @@ mod tests {
             ..passed(job, "test", 4, 77)
         }));
         let usual = Usual::of(&checks);
-        let full = usual.run_time(&setting(4, &[])).unwrap();
-        assert_eq!((full.median, full.runs), (Duration::from_millis(5_000), 4));
+        let full = usual.run_time(&job(4, &[])).unwrap();
+        assert_eq!((full.median_ms, full.runs), (5_000, 4));
         // The first got in line at 0 and ran 9 s: it ended last.
-        assert_eq!(full.latest_at, 9_000);
-        assert_eq!(
-            usual.run_time(&setting(2, &[])).map(|r| r.median),
-            Some(Duration::from_millis(100))
-        );
-        assert_eq!(
-            usual
-                .run_time(&setting(4, &["a.test.ts"]))
-                .map(|r| r.median),
-            Some(Duration::from_millis(10))
-        );
+        assert_eq!(full.latest_at_ms, 9_000);
+        let median = |job: &Job| usual.run_time(job).map(|run| run.median_ms);
+        assert_eq!(median(&job(2, &[])), Some(100));
+        assert_eq!(median(&job(4, &["a.test.ts"])), Some(10));
         // Too few runs, or none.
-        assert_eq!(Usual::of(&checks[..2]).run_time(&setting(4, &[])), None);
-        assert_eq!(
-            usual.run_time(&Setting {
-                task: "lint".to_owned(),
-                ..setting(1, &[])
-            }),
-            None
-        );
+        assert_eq!(Usual::of(&checks[..2]).run_time(&job(4, &[])), None);
+        let lint = Job {
+            task: "lint".to_owned(),
+            ..job(1, &[])
+        };
+        assert_eq!(median(&lint), None);
     }
 }
