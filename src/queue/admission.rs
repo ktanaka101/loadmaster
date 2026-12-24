@@ -278,6 +278,14 @@ impl<'a> Claim<'a> {
         self.demands[0].most = cores.into();
     }
 
+    /// Whether the two could run together.
+    fn fits_beside(&self, other: &Claim) -> bool {
+        self.demands.iter().all(|mine| {
+            let theirs = other.on(mine.dim);
+            theirs.is_none_or(|theirs| mine.least + theirs.least <= mine.limit.min(theirs.limit))
+        })
+    }
+
     fn on(&self, dim: Dim) -> Option<&Demand<'a>> {
         self.demands.iter().find(|demand| demand.dim == dim)
     }
@@ -303,15 +311,16 @@ impl<'a> Claim<'a> {
 /// could use beside it.
 struct Start<'a> {
     at: usize,
-    others: Vec<usize>,
-    /// The limit that what runs beside X keeps on each dimension: X's, or if X
-    /// does not use it, the largest that `others` got in line with.
+    /// The limit that they keep on each dimension: X's, or if X does not use it,
+    /// the largest that any of them got in line with.
     within: BTreeMap<Dim<'a>, u64>,
-    /// Those of `others` that could run beside X.
+    /// Those that could run beside X.
     fitting: Vec<usize>,
     /// What all of `fitting` would use together.
     together: BTreeMap<Dim<'a>, Together>,
-    /// The dimensions that `fitting` could fill, worked out exactly.
+    /// The dimensions that `fitting` could fill, the least room first.
+    tight: Vec<(u64, Dim<'a>)>,
+    /// Those that are worked out exactly.
     tracked: Vec<Tracked<'a>>,
     /// By the dimension they use most of.
     sets: BTreeMap<Dim<'a>, Sets>,
@@ -325,92 +334,17 @@ struct Together {
 
 /// The states of a start are what a set of jobs takes of its tracked
 /// dimensions, as digits of one number: `state / stride % (room + 1)`.
-#[derive(Debug, PartialEq)]
 struct Tracked<'a> {
     dim: Dim<'a>,
     room: u64,
     stride: u64,
 }
 
-impl<'a> Start<'a> {
-    fn of(line: &[Claim<'a>], at: usize) -> Start<'a> {
-        Start {
-            at,
-            others: Vec::new(),
-            within: line[at].demands.iter().map(|d| (d.dim, d.limit)).collect(),
-            fitting: Vec::new(),
-            together: BTreeMap::new(),
-            tracked: Vec::new(),
-            sets: BTreeMap::new(),
-        }
-    }
-
-    fn add(&mut self, line: &[Claim<'a>], other: usize) {
-        self.others.push(other);
-        let mut more_may_fit = false;
-        for demand in &line[other].demands {
-            if !line[self.at].uses(demand.dim) {
-                let before = self.within.get(&demand.dim).copied();
-                let within = demand.limit.max(before.unwrap_or(0));
-                more_may_fit |= before.is_some_and(|before| before < within);
-                self.within.insert(demand.dim, within);
-            }
-        }
-        let mut new = vec![other];
-        if more_may_fit {
-            self.fitting.clear();
-            self.together.clear();
-            self.sets.clear();
-            new = self.others.clone();
-        }
-        new.retain(|&i| self.fits(line, &line[i]));
-        for i in new {
-            self.fitting.push(i);
-            for demand in &line[i].demands {
-                let together = self.together.entry(demand.dim).or_insert(Together {
-                    most: 0,
-                    binding: i,
-                });
-                together.most += demand.most;
-                if demand.limit < line[together.binding].limit(demand.dim) {
-                    together.binding = i;
-                }
-            }
-        }
-        let tracked = self.track(line);
-        if self.tracked != tracked {
-            self.tracked = tracked;
-            self.sets.clear();
-        }
-    }
-
-    fn fits(&self, line: &[Claim], other: &Claim) -> bool {
-        other.demands.iter().all(|demand| {
-            let limit = demand.limit.min(self.within[&demand.dim]);
-            line[self.at].least(demand.dim) + demand.least <= limit
-        })
-    }
-
-    fn room(&self, line: &[Claim], dim: Dim) -> u64 {
-        self.within[&dim].saturating_sub(line[self.at].least(dim))
-    }
-
-    fn tight(&self, line: &[Claim<'a>]) -> Vec<(u64, Dim<'a>)> {
-        let mut tight: Vec<(u64, Dim)> = self
-            .together
-            .iter()
-            .map(|(&dim, together)| (self.room(line, dim), dim, together.most))
-            .filter(|&(room, _, most)| most > room)
-            .map(|(room, dim, _)| (room, dim))
-            .collect();
-        tight.sort();
-        tight
-    }
-
-    fn track(&self, line: &[Claim<'a>]) -> Vec<Tracked<'a>> {
+impl<'a> Tracked<'a> {
+    fn of(tight: &[(u64, Dim<'a>)]) -> Vec<Tracked<'a>> {
         let mut states = 1;
         let mut tracked = Vec::new();
-        for (room, dim) in self.tight(line) {
+        for &(room, dim) in tight {
             if room <= TRACKED_ROOM && states * (room + 1) <= STATES {
                 tracked.push(Tracked {
                     dim,
@@ -421,6 +355,65 @@ impl<'a> Start<'a> {
             }
         }
         tracked
+    }
+}
+
+impl<'a> Start<'a> {
+    fn of(line: &[Claim<'a>], at: usize) -> Start<'a> {
+        Start {
+            at,
+            within: line[at].demands.iter().map(|d| (d.dim, d.limit)).collect(),
+            fitting: Vec::new(),
+            together: BTreeMap::new(),
+            tight: Vec::new(),
+            tracked: Vec::new(),
+            sets: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, line: &[Claim<'a>], other: usize) {
+        let (x, claim) = (&line[self.at], &line[other]);
+        for demand in &claim.demands {
+            if !x.uses(demand.dim) {
+                let within = self.within.entry(demand.dim).or_default();
+                *within = demand.limit.max(*within);
+            }
+        }
+        if x.fits_beside(claim) {
+            self.fitting.push(other);
+            for demand in &claim.demands {
+                let together = self.together.entry(demand.dim).or_insert(Together {
+                    most: 0,
+                    binding: other,
+                });
+                together.most += demand.most;
+                if demand.limit < line[together.binding].limit(demand.dim) {
+                    together.binding = other;
+                }
+            }
+        }
+        let tight = self.find_tight(line);
+        if self.tight != tight {
+            self.tracked = Tracked::of(&tight);
+            self.tight = tight;
+            self.sets.clear();
+        }
+    }
+
+    fn room(&self, line: &[Claim], dim: Dim) -> u64 {
+        self.within[&dim].saturating_sub(line[self.at].least(dim))
+    }
+
+    fn find_tight(&self, line: &[Claim<'a>]) -> Vec<(u64, Dim<'a>)> {
+        let mut tight: Vec<(u64, Dim)> = self
+            .together
+            .iter()
+            .map(|(&dim, together)| (self.room(line, dim), dim, together.most))
+            .filter(|&(room, _, most)| most > room)
+            .map(|(room, dim, _)| (room, dim))
+            .collect();
+        tight.sort();
+        tight
     }
 
     fn binding<'l>(&self, line: &'l [Claim<'a>], dim: Dim) -> Option<&'l Claim<'a>> {
@@ -457,7 +450,7 @@ impl<'a> Start<'a> {
             return Some(Vec::new());
         };
         let agrees = |(dim, t): (&Dim, &Together)| line[t.binding].limit(*dim) >= self.within[dim];
-        let sure = self.tight(line).len() == self.tracked.len() && self.together.iter().all(agrees);
+        let sure = self.tight.len() == self.tracked.len() && self.together.iter().all(agrees);
         sure.then(|| {
             let mut jobs: Vec<usize> = sets.jobs_at_top().collect();
             jobs.sort();
