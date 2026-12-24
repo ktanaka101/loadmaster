@@ -80,7 +80,6 @@ impl From<&Job> for JobRef {
 }
 
 impl Wait {
-    /// Every job its reasons name.
     pub fn jobs(&self) -> BTreeSet<JobId> {
         self.short
             .iter()
@@ -99,7 +98,6 @@ impl Wait {
             .collect()
     }
 
-    /// The jobs that hold what it waits for.
     pub fn holders(&self) -> BTreeSet<JobId> {
         self.short
             .iter()
@@ -113,7 +111,6 @@ impl Wait {
     }
 }
 
-/// "4 cores (8 of 8 in use by #41 `e2e`) and `db` (...)".
 impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&join_and(self.short.iter().map(Shortage::to_string)))

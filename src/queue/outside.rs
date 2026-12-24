@@ -11,12 +11,11 @@ use super::{Job, JobState, Queue, cores_in_use, load_jobs};
 use crate::cpu;
 use crate::time;
 
-/// How long a measurement stands.
-const FRESH: u64 = 3_000;
+const STANDS_FOR_MS: u64 = 3_000;
 const SAMPLE: Duration = Duration::from_millis(250);
-/// One this recent is averaged with the next, so that a moment's burst does
-/// not decide what a job starts with.
-const RECENT: u64 = 10_000;
+/// For this long it is averaged with the next, so that a moment's burst does not
+/// decide what a job starts with.
+const COUNTS_FOR_MS: u64 = 10_000;
 
 /// All the machine's busy cores but those that running jobs were granted: a
 /// job that uses more than it was granted counts as outside.
@@ -45,7 +44,6 @@ impl Outside {
 }
 
 impl Queue {
-    /// [`Queue::outside`], if a job that has not started adapts to it.
     pub fn outside_for(&self, jobs: &[Job]) -> Result<Option<Outside>> {
         let adapts = |job: &Job| job.state != JobState::Running && job.adapt_cpu;
         if jobs.iter().any(adapts) {
@@ -55,11 +53,10 @@ impl Queue {
         }
     }
 
-    /// `None` if the OS does not report CPU time.
     pub fn outside(&self, jobs: &[Job]) -> Result<Option<Outside>> {
         let last = self.last_measured()?;
         if let Some((at, outside)) = last
-            && younger_than(FRESH, at)
+            && younger_than(STANDS_FOR_MS, at)
         {
             return Ok(outside);
         }
@@ -77,11 +74,10 @@ impl Queue {
             (share * cores - granted as f64).clamp(0.0, cores)
         });
         let recent = last
-            .filter(|&(at, _)| younger_than(RECENT, at))
+            .filter(|&(at, _)| younger_than(COUNTS_FOR_MS, at))
             .and_then(|(_, outside)| Some(outside?.busy));
         let busy = smoothed(busy, recent);
         let tx = self.begin()?;
-        // Unless another process stored a later one meanwhile.
         tx.execute(
             "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET at = ?1, cores = ?2, outside = ?3

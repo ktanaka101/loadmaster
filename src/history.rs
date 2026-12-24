@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use crate::queue::{Job, PARK_TTL};
 use crate::time::parse_time;
 
-/// Enough of the log's end for the usual run times and the latest checks.
 const RECENT_BYTES: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +92,6 @@ pub struct Record {
     pub limits: BTreeMap<String, Limit>,
 }
 
-/// Which checks to look at.
 #[derive(Default, clap::Args)]
 pub struct Period {
     /// Only checks that got in line from this time on: a period ago (12h,
@@ -113,7 +111,6 @@ impl Period {
     }
 }
 
-/// How a check ended, for whoever asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckResult {
@@ -128,7 +125,6 @@ pub enum CheckResult {
 }
 
 impl Record {
-    /// Of a run of `job`, as far as the queue knows it.
     pub fn of(job: &Job) -> Record {
         Record {
             job: job.id,
@@ -180,18 +176,15 @@ impl Record {
         self.queued_at + self.wait_ms + self.run_ms.unwrap_or(0)
     }
 
-    /// The cores its slot held while it ran.
     pub fn cores(&self) -> u32 {
         self.granted.unwrap_or(self.weight)
     }
 
-    /// The cores it kept busy, on average.
     pub fn cores_busy(&self) -> Option<f64> {
         let run = self.run_ms.filter(|&run| run > 0)?;
         Some(self.cpu_ms? as f64 / run as f64)
     }
 
-    /// Whether it took up the place in line that `earlier` gave up.
     fn resumes(&self, earlier: &Record) -> bool {
         // Parking and getting in line again can both wait for the database.
         const SLACK: u64 = 120_000;
@@ -200,8 +193,8 @@ impl Record {
     }
 }
 
-/// The checks asked for, one record each: the runs that resumed a place in
-/// line are joined to the one that first got it, and the canceled ones marked.
+/// One record for each check asked for: the runs that resumed a place in line
+/// are joined to the one that first got it.
 pub fn checks(records: Vec<Record>) -> Vec<Record> {
     let mut canceled: HashSet<(i64, u64)> = HashSet::new();
     let mut gave_up: HashMap<i64, Record> = HashMap::new();
@@ -251,7 +244,7 @@ pub fn append(state_dir: &Path, record: &Record) -> io::Result<()> {
         .write_all(line.as_bytes())
 }
 
-/// Every record, in the order written, and the number of lines that are none.
+/// And the number of lines that are no record.
 pub fn read(state_dir: &Path) -> Result<(Vec<Record>, usize)> {
     let path = path(state_dir);
     match std::fs::read(&path) {
@@ -264,8 +257,7 @@ pub fn read(state_dir: &Path) -> Result<(Vec<Record>, usize)> {
     }
 }
 
-/// The latest records, at a cost that does not grow with the log; none if it
-/// cannot be read, since what they say only helps.
+/// None if the log cannot be read: what they say only helps.
 pub fn read_recent(state_dir: &Path) -> Vec<Record> {
     read_last(&path(state_dir), RECENT_BYTES).unwrap_or_default()
 }

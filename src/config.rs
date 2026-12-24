@@ -97,7 +97,6 @@ struct MachineFile {
 #[derive(Debug)]
 pub struct MachineConfig {
     pub capacity: u32,
-    /// Where it came from, in words.
     pub capacity_source: String,
     pub measure_only: bool,
     pub adapt_to_outside_cpu: bool,
@@ -217,7 +216,6 @@ fn checkout_of(config: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
 }
 
-/// The checkout that this process runs in.
 pub fn this_checkout() -> Result<PathBuf> {
     Ok(checkout_of(&locate(&current_dir()?)?))
 }

@@ -22,7 +22,6 @@ impl ProcessId {
             .ok_or_else(|| io::Error::other("cannot read this process's start time"))
     }
 
-    /// `None` if no process with this PID runs.
     pub fn of(pid: u32) -> io::Result<Option<ProcessId>> {
         Ok(look(pid)?.map(|process| ProcessId {
             pid,
@@ -39,7 +38,6 @@ impl ProcessId {
         !matches!(self.look(), Ok(None))
     }
 
-    /// By Ctrl-Z or SIGSTOP.
     pub fn is_stopped(&self) -> bool {
         matches!(self.look(), Ok(Some(Process { stopped: true, .. })))
     }
@@ -53,11 +51,9 @@ impl ProcessId {
     }
 }
 
-/// A process group, by its leader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessGroup {
     pub pgid: u32,
-    /// `None` if it could not be read.
     pub leader_start_time: Option<u64>,
 }
 
@@ -70,7 +66,7 @@ impl ProcessGroup {
         }
     }
 
-    /// Whether any process in it runs; true if the OS does not tell.
+    /// Like [`ProcessId::is_alive`], true if the OS does not tell.
     pub fn is_alive(&self) -> bool {
         match (look(self.pgid), self.leader_start_time) {
             // The OS gives no other process the PID while the group exists.
@@ -80,7 +76,6 @@ impl ProcessGroup {
         }
     }
 
-    /// False if the OS does not tell.
     pub fn leader_exited(&self) -> bool {
         self.leader_start_time.is_some_and(|start_time| {
             let leader = ProcessId {
@@ -91,7 +86,6 @@ impl ProcessGroup {
         })
     }
 
-    /// Those that run, as far as the OS tells.
     pub fn members(&self) -> Vec<Process> {
         let members = list_group(self.pgid).map_or_else(|_| Vec::new(), |listing| listing.members);
         members
@@ -159,7 +153,7 @@ struct Listing {
     complete: bool,
 }
 
-/// One that runs: it has not exited, waited for or not.
+/// One that has not exited.
 #[derive(Debug, Clone, Serialize)]
 pub struct Process {
     pub pid: u32,
@@ -175,7 +169,6 @@ pub struct Process {
     group: Option<u32>,
 }
 
-/// "41 `sh`".
 impl fmt::Display for Process {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} `{}`", self.pid, self.name)
@@ -186,7 +179,6 @@ pub fn list(processes: &[Process]) -> String {
     join_few(processes.iter().map(Process::to_string))
 }
 
-/// "process group 41: 41 `sh`, 42 `node` and 2 more".
 pub fn describe_group(pgid: u32, members: &[Process]) -> String {
     if members.is_empty() {
         format!("process group {pgid}")
@@ -235,7 +227,6 @@ impl Descendants {
         }
     }
 
-    /// Those that run outside the process group `pgid`.
     pub fn outside_group(&self, pgid: u32) -> Vec<Process> {
         let is_outside = |process: &Process| process.group.is_some_and(|group| group != pgid);
         self.seen
@@ -405,7 +396,6 @@ fn list_pids(
             pids.retain(|&pid| pid > 0);
             return Ok(pids);
         }
-        // There may be more.
         pids.resize(2 * count, 0);
     }
 }
@@ -487,7 +477,6 @@ fn list_group(pgid: u32) -> io::Result<Listing> {
     Ok(listing)
 }
 
-/// Whether `/proc` is mounted with `hidepid`.
 #[cfg(target_os = "linux")]
 fn hides_processes() -> bool {
     static HIDES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -84,7 +84,7 @@ fn killing_loadmaster_and_its_task_frees_the_slot_on_the_next_update() {
     // `clean` is the first state update after the kill.
     let clean = sandbox.run(&["clean"]);
     assert!(
-        stdout(&clean).contains("reclaimed 1 job(s)"),
+        stdout(&clean).contains("reclaimed 1 job"),
         "{}",
         stdout(&clean)
     );

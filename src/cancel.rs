@@ -1,6 +1,6 @@
 //! `loadmaster cancel` and `loadmaster clean`.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::env;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,11 +10,11 @@ use anyhow::{Context, Result};
 use crate::config;
 use crate::history::{Outcome, Record};
 use crate::process::ProcessId;
-use crate::queue::{self, Job, JobId, JobState};
+use crate::queue::{self, Job, JobId, JobState, Queue};
 use crate::run::POLL_INTERVAL;
 use crate::runner::HELD_ENV;
 use crate::time::{self, format_since};
-use crate::words::{print, say};
+use crate::words::{count, print, say, who};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -36,52 +36,46 @@ pub struct Args {
     kill: bool,
 }
 
+const HINT_AFTER: Duration = Duration::from_secs(10);
+
 pub fn clean() -> Result<i32> {
     let (_, queue) = queue::open()?;
     let reaped = queue.snapshot()?.reaped;
-    let mut out = String::new();
     if reaped.is_empty() {
-        out += "nothing to reclaim\n";
-    } else {
-        out += &format!("reclaimed {} job(s):\n", reaped.len());
-        for job in &reaped {
-            out += &format!(
-                "  #{} {} (weight {}) in {}\n",
-                job.id,
-                job.task,
-                job.weight,
-                job.dir.display()
-            );
-        }
+        print("nothing to reclaim\n");
+        return Ok(0);
+    }
+    let mut out = format!("reclaimed {}:\n", count(reaped.len(), "job"));
+    for job in &reaped {
+        out += &format!(
+            "  {} (weight {}) in {}\n",
+            who(job.id, &job.task),
+            job.weight,
+            job.dir.display()
+        );
     }
     print(&out);
     Ok(0)
 }
 
-/// After this long, `cancel` says which jobs are still stopping.
-const CANCEL_HINT_AFTER: Duration = Duration::from_secs(10);
-
 pub fn run(args: Args) -> Result<i32> {
     let (_, queue) = queue::open()?;
-    // The job this runs in, if any: canceling it would end this command.
-    let own = env::var(HELD_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<JobId>().ok());
-    // Each once: a second SIGTERM would reach the task again.
-    let ids: BTreeSet<JobId> = if args.here {
+    let mut ids: Vec<JobId> = if args.here {
         let here = config::this_checkout()?;
         let jobs = queue.snapshot()?.jobs.into_iter();
         jobs.filter(|job| job.checkout == here)
             .map(|job| job.id)
             .collect()
     } else {
-        args.ids.iter().copied().collect()
+        args.ids
     };
+    ids.sort_unstable();
+    ids.dedup();
+    let own = env::var(HELD_ENV).unwrap_or_default();
     let mut out = String::new();
-    // Each job asked to stop, and what it was doing for how long.
-    let mut stopping: Vec<(Job, String)> = Vec::new();
+    let mut stopping: BTreeMap<JobId, String> = BTreeMap::new();
     for id in ids {
-        if Some(id) == own {
+        if id.to_string() == own.trim() {
             say!("not canceling job #{id}: this command runs in it");
             continue;
         }
@@ -91,86 +85,79 @@ pub fn run(args: Args) -> Result<i32> {
             }
             continue;
         };
-        let now = time::now();
-        queue.log(&Record {
-            outcome: Outcome::Canceled,
-            wait_ms: job
-                .started_at
-                .unwrap_or(now)
-                .saturating_sub(job.enqueued_at),
-            run_ms: job.started_at.map(|at| now.saturating_sub(at)),
-            ..Record::of(&job)
-        });
-        let what = match (job.state, job.started_at) {
+        log(&queue, &job);
+        let who = who(id, &job.task);
+        let (doing, since) = match (job.state, job.started_at) {
             (JobState::Parked, _) => {
-                out += &format!("dropped the kept place of #{id} `{}`\n", job.task);
+                out += &format!("dropped the kept place of {who}\n");
                 continue;
             }
-            (JobState::Running, Some(at)) => format!("running for {}", format_since(at)),
-            (JobState::Running, None) => "running".to_owned(),
-            (JobState::Waiting, _) => format!("waiting for {}", format_since(job.enqueued_at)),
+            (_, Some(started_at)) => ("running", started_at),
+            (_, None) => ("waiting", job.enqueued_at),
         };
-        stopping.push((job, what));
+        let canceled = format!("canceled {who} ({doing} for {})\n", format_since(since));
+        stopping.insert(id, canceled);
     }
     if stopping.is_empty() && out.is_empty() {
         print("no jobs to cancel\n");
         return Ok(0);
     }
-    // Gone once its loadmaster has left the line, or its task has exited and
-    // freed the slot. The request in the queue records what was asked and
-    // what was done, so nothing is sent twice (see `Queue::stop`). A job's
-    // loadmaster acts on it; one stopped with Ctrl-Z acts on nothing, so it
-    // is continued. A job whose loadmaster is gone has its task signalled.
-    // A job can change meanwhile: one that gave up waiting (exit code 75)
-    // keeps its place, which is dropped rather than left to expire, and a
-    // re-run that resumes the place takes the request on.
-    let started = Instant::now();
+    let since = Instant::now();
     let mut hinted = false;
     loop {
-        let jobs = queue.snapshot()?.jobs;
-        let left: Vec<&Job> = jobs
-            .iter()
-            .filter(|job| stopping.iter().any(|(stopped, _)| stopped.id == job.id))
-            .collect();
+        let mut left = queue.snapshot()?.jobs;
+        left.retain(|job| stopping.contains_key(&job.id));
         if left.is_empty() {
             break;
         }
         for job in &left {
-            if job.state == JobState::Parked || job.is_orphaned() {
-                queue.stop(job.id, args.kill)?;
-            } else if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
-                && let Err(e) = owner.signal(libc::SIGCONT)
-                && owner.is_stopped()
-            {
-                return Err(e).with_context(|| {
-                    format!(
-                        "cannot stop job #{}: its loadmaster (process {}) is stopped, and this \
-                         process may not continue it, as in a sandbox",
-                        job.id, owner.pid
-                    )
-                });
-            }
+            keep_stopping(&queue, job, args.kill)?;
         }
-        if !hinted && started.elapsed() >= CANCEL_HINT_AFTER {
+        if !hinted && since.elapsed() >= HINT_AFTER {
             hinted = true;
-            for job in left {
-                say!(
-                    "#{} `{}` is still stopping{}",
-                    job.id,
-                    job.task,
-                    if args.kill {
-                        String::new()
-                    } else {
-                        format!("; `loadmaster cancel --kill {}` ends it at once", job.id)
-                    }
-                );
+            for job in &left {
+                let hint = if args.kill {
+                    String::new()
+                } else {
+                    format!("; `loadmaster cancel --kill {}` ends it at once", job.id)
+                };
+                say!("{} is still stopping{hint}", who(job.id, &job.task));
             }
         }
         thread::sleep(POLL_INTERVAL);
     }
-    for (job, what) in &stopping {
-        out += &format!("canceled #{} `{}` ({what})\n", job.id, job.task);
-    }
+    out.extend(stopping.into_values());
     print(&out);
     Ok(0)
+}
+
+fn log(queue: &Queue, job: &Job) {
+    let now = time::now();
+    let started_at = job.started_at.unwrap_or(now);
+    queue.log(&Record {
+        outcome: Outcome::Canceled,
+        wait_ms: started_at.saturating_sub(job.enqueued_at),
+        run_ms: job.started_at.map(|at| now.saturating_sub(at)),
+        ..Record::of(job)
+    });
+}
+
+/// Does what the job's loadmaster cannot do itself: it may have given up, died or
+/// been stopped with Ctrl-Z since.
+fn keep_stopping(queue: &Queue, job: &Job, kill: bool) -> Result<()> {
+    if job.state == JobState::Parked || job.is_orphaned() {
+        queue.stop(job.id, kill)?;
+    } else if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
+        && let Err(e) = owner.signal(libc::SIGCONT)
+        && owner.is_stopped()
+    {
+        return Err(e).with_context(|| {
+            format!(
+                "cannot stop job #{}: its loadmaster (process {}) is stopped, and this process \
+                 may not continue it, as in a sandbox",
+                job.id, owner.pid
+            )
+        });
+    }
+    Ok(())
 }

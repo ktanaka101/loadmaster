@@ -59,8 +59,6 @@ pub fn run(args: Args) -> Result<i32> {
     Ok(EXIT_NOT_HELD)
 }
 
-/// The running job that `held`, a [`HELD_ENV`], names, if it is of the checkout
-/// `here`; else why not.
 fn holder<'a>(jobs: &'a [Job], held: &str, here: &Path) -> Result<&'a Job, String> {
     if held.is_empty() {
         return Err(format!("{HELD_ENV} is not set"));
@@ -101,7 +99,6 @@ pub fn run_nested(held: &str, repo: &RepoConfig, task: &Task, args: &[String]) -
     Ok(cannot_run(&task.cmd[0], &err))
 }
 
-/// Why `task` cannot run in the slot of `holder`, and what to change.
 fn does_not_fit(task: &Task, holder: &Job) -> Option<String> {
     let holds = who(holder.id, &holder.task);
     let weight = task.weight.get().min(holder.capacity);
@@ -173,7 +170,6 @@ fn record_refusal(state_dir: &Path, job: JobId, line: &str) {
         .and_then(|mut file| file.write_all(line.as_bytes()));
 }
 
-/// The refusals inside `job`, which are then forgotten.
 pub fn take_refusals(state_dir: &Path, job: JobId) -> Vec<String> {
     let file = refusals_file(state_dir, job);
     let lines = fs::read_to_string(&file).unwrap_or_default();

@@ -28,7 +28,6 @@ pub struct Args {
     json: bool,
 }
 
-/// A check that ended earlier is for `loadmaster report`.
 const LATELY: u64 = 30 * 60_000;
 const MOST_ENDED: usize = 5;
 
@@ -163,8 +162,6 @@ impl Status {
         out
     }
 
-    /// Its jobs, and for each that waits, the jobs ahead that have not started
-    /// and those that it waits for.
     fn concerning_this_checkout(&self) -> BTreeSet<JobId> {
         let mut ids = BTreeSet::new();
         for (at, job) in self.jobs.iter().enumerate() {
@@ -183,7 +180,6 @@ impl Status {
     }
 }
 
-/// How much of each resource that a job uses the running ones take.
 fn resources(jobs: &[Job], machine: &MachineConfig) -> Vec<Resource> {
     let mut resources: BTreeMap<&str, Resource> = BTreeMap::new();
     for job in jobs {
@@ -226,7 +222,6 @@ fn ended_lately(checks: &[Record], here: &Path, jobs: &[Job]) -> Vec<Ended> {
     ended
 }
 
-/// "1 running, 2 waiting".
 fn count_by_state(jobs: &[&JobStatus]) -> String {
     let mut counts: BTreeMap<State, usize> = BTreeMap::new();
     for job in jobs {

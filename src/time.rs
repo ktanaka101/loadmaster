@@ -13,7 +13,6 @@ pub fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// `0.4s`, `12s`, `3m05s`, `2h10m`.
 pub fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {
@@ -28,12 +27,10 @@ pub fn format_ms(ms: u64) -> String {
     format_duration(Duration::from_millis(ms))
 }
 
-/// How long ago `at` was.
 pub fn format_since(at: u64) -> String {
     format_ms(now().saturating_sub(at))
 }
 
-/// Local time, `2026-10-11 09:12`.
 pub fn format_time(at: u64) -> String {
     // libc deprecates `time_t` on musl ahead of a change in its size.
     #[allow(deprecated)]
@@ -54,8 +51,6 @@ pub fn format_time(at: u64) -> String {
     )
 }
 
-/// A period ago (`90m`, `12h`, `7d`, `2w`) or a local time
-/// (`2026-10-12T16:44`, `2026-10-12 16:44`, `2026-10-12`).
 pub fn parse_time(text: &str) -> Result<u64, String> {
     period(text)
         .map(|period| now().saturating_sub(period))
@@ -105,12 +100,10 @@ fn local_time(text: &str) -> Option<u64> {
     tm.tm_mday = day;
     tm.tm_hour = hour;
     tm.tm_min = minute;
-    // The C library decides whether daylight saving time applies.
     tm.tm_isdst = -1;
     // SAFETY: `tm` is valid for the duration of the call.
     let secs = unsafe { libc::mktime(&mut tm) };
-    // mktime moves a time that does not exist (February 30, 24:00, an hour
-    // that daylight saving time skips) to one that does.
+    // It moves a time that does not exist, such as February 30, to one that does.
     let moved = (tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) != (month - 1, day, hour, minute);
     if secs == -1 || moved {
         return None;

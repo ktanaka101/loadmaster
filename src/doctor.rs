@@ -57,7 +57,6 @@ impl Finding {
         }
     }
 
-    /// Of what this process tried.
     fn of(check: &'static str, tried: Result<String>) -> Finding {
         match tried {
             Ok(message) => Finding::new(Level::Ok, check, message),
@@ -142,7 +141,6 @@ pub fn run(args: Args) -> Result<i32> {
     Ok(i32::from(problems > 0))
 }
 
-/// Whether what agents read, or run checks with, sends them through loadmaster.
 fn instructions(checkout: &Path) -> Finding {
     const CHECK: &str = "instructions";
     const FILES: [&str; 8] = [
@@ -317,8 +315,6 @@ fn codex(config: &Value, state_dir: &Path) -> Finding {
     }
 }
 
-/// Whether one of the `paths` that a tool lets commands write to has `dir` in it:
-/// itself or a parent, which may end in `/**`.
 fn any_covers(paths: &Value, dir: &Path) -> bool {
     let home = config::home().unwrap_or_default();
     let covers = |path: &str| {

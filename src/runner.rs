@@ -19,7 +19,6 @@ pub const HELD_ENV: &str = "LOADMASTER_HELD";
 /// In a task's environment, the cores that the job got.
 pub const WEIGHT_ENV: &str = "LOADMASTER_WEIGHT";
 
-/// Those that a task can act on.
 pub const STOP_SIGNALS: [(&str, i32); 6] = [
     ("SIGTERM", libc::SIGTERM),
     ("SIGINT", libc::SIGINT),
@@ -37,14 +36,12 @@ pub fn signal_name(signal: i32) -> String {
     }
 }
 
-/// Without a shell: the arguments arrive as they were given.
 pub fn command(cmd: &[String], args: &[String], dir: &Path) -> Command {
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]).args(args).current_dir(dir);
     command
 }
 
-/// The signals that end a wait, and are passed on to a running task.
 pub struct Signals([(i32, Arc<AtomicBool>); 3]);
 
 impl Signals {
@@ -63,7 +60,7 @@ impl Signals {
         Ok(Signals(signals))
     }
 
-    /// Those that came since the last call, SIGTERM last: see [`Task::pass_on`].
+    /// SIGTERM last: see [`Task::pass_on`].
     pub fn take(&self) -> Vec<i32> {
         self.0
             .iter()
@@ -114,7 +111,6 @@ impl Task {
         self.stop_sent |= sent && signal == self.stop_signal;
     }
 
-    /// See [`Descendants`].
     pub fn look(&mut self) {
         self.descendants.look(&self.group);
     }

@@ -10,15 +10,13 @@ use std::sync::OnceLock;
 use crate::config;
 use crate::queue::JobId;
 
-/// Says a line on stderr.
 macro_rules! say {
     ($($arg:tt)*) => {
         crate::words::say_line(format_args!($($arg)*))
     };
 }
 
-/// [`say!`] for a line that only informs (a job started, waits, ended),
-/// which `LOADMASTER_QUIET` leaves out; what asks for action is always said.
+/// For what asks for no action, which `LOADMASTER_QUIET` leaves out.
 macro_rules! tell {
     ($($arg:tt)*) => {
         if !crate::words::quiet() {
@@ -30,14 +28,11 @@ macro_rules! tell {
 pub(crate) use {say, tell};
 
 pub fn say_line(line: fmt::Arguments) {
-    // In one write, to stay whole among what the task writes; and `eprintln!`
-    // would panic where stderr is a closed pipe.
+    // One write stays whole among those of the task, and `eprintln!` would panic
+    // where stderr is a closed pipe.
     let _ = io::stderr().write_all(format!("loadmaster: {line}\n").as_bytes());
 }
 
-/// Set (not empty, not `0`): `run` says only what asks for action
-/// (warnings, errors, giving up, `next:`), so the task's stderr passes
-/// through as it is.
 const QUIET_ENV: &str = "LOADMASTER_QUIET";
 
 pub fn quiet() -> bool {
@@ -45,12 +40,10 @@ pub fn quiet() -> bool {
     *QUIET.get_or_init(|| env::var_os(QUIET_ENV).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
-/// "#42 `test`".
 pub fn who(id: JobId, task: &str) -> String {
     format!("#{id} `{task}`")
 }
 
-/// `path` with the home directory as `~`: shorter, for an agent's context.
 pub fn tilde(path: &Path) -> String {
     let home = config::home();
     match home.and_then(|home| path.strip_prefix(home).ok()) {
@@ -61,11 +54,10 @@ pub fn tilde(path: &Path) -> String {
 }
 
 pub fn print(text: &str) {
-    // Ignore EPIPE (e.g. `loadmaster status | head`).
+    // `println!` would panic where stdout is a closed pipe, as in `| head`.
     let _ = io::stdout().lock().write_all(text.as_bytes());
 }
 
-/// "a", "a and b", "a, b and c".
 pub fn join_and(parts: impl IntoIterator<Item = String>) -> String {
     let mut parts: Vec<String> = parts.into_iter().collect();
     match parts.pop() {
@@ -75,7 +67,6 @@ pub fn join_and(parts: impl IntoIterator<Item = String>) -> String {
     }
 }
 
-/// "a, b, c and 2 more".
 pub fn join_few(parts: impl IntoIterator<Item = String>) -> String {
     const SHOWN: usize = 3;
     let mut parts = parts.into_iter();
@@ -94,13 +85,11 @@ pub fn format_ahead(ahead: usize) -> String {
     }
 }
 
-/// "1 core", "3 cores".
 pub fn count(n: impl Display + PartialEq + From<u8>, what: &str) -> String {
     let s = if n == 1.into() { "" } else { "s" };
     format!("{n} {what}{s}")
 }
 
-/// "db=1,gpu=2".
 pub fn format_uses(uses: &BTreeMap<String, impl Display>) -> String {
     if uses.is_empty() {
         return "-".to_owned();
@@ -109,7 +98,6 @@ pub fn format_uses(uses: &BTreeMap<String, impl Display>) -> String {
     uses.collect::<Vec<_>>().join(",")
 }
 
-/// Its first column to the left, and the others to the right.
 pub fn table(rows: &[Vec<String>]) -> String {
     let columns = rows.first().map_or(0, Vec::len);
     let width = |at: usize| rows.iter().map(|row| row[at].chars().count()).max();
@@ -127,7 +115,6 @@ pub fn table(rows: &[Vec<String>]) -> String {
     out
 }
 
-/// As one could type it in a shell.
 pub fn display_command(words: &[String]) -> String {
     let quoted = words.iter().map(|word| {
         let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);

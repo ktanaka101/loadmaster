@@ -48,7 +48,6 @@ pub const QUEUE_DB_FILE: &str = "queue-v4.db";
 /// How long a run that gave up waiting keeps its place, in milliseconds.
 pub const PARK_TTL: u64 = 120_000;
 
-/// For another process's lock on the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 // AUTOINCREMENT, so that a LOADMASTER_HELD that leaked never names a later job.
@@ -121,7 +120,6 @@ pub const PROTOCOL: i64 = 2;
 pub enum JobState {
     #[default]
     Waiting,
-    /// Gave up waiting, and keeps its place for a re-run.
     Parked,
     Running,
 }
@@ -133,14 +131,11 @@ pub struct Job {
     pub task: String,
     /// At most `capacity`.
     pub weight: u32,
-    /// The least cores it may start with.
     pub min_weight: u32,
     pub state: JobState,
-    /// Where it was asked for. A run with the same `dir`, `task` and `args`
-    /// resumes a parked one.
+    /// Where it was asked for; its task runs in `checkout`.
     pub dir: PathBuf,
     pub args: Vec<String>,
-    /// See [`RepoConfig::checkout`].
     pub checkout: PathBuf,
     /// `None` once parked, or handed over to `child`.
     pub owner: Option<ProcessId>,
@@ -155,11 +150,11 @@ pub struct Job {
     pub adapt_cpu: bool,
     pub uses: Vec<Use>,
     pub stop_signal: i32,
-    /// The cores it started with.
     pub granted: Option<u32>,
 }
 
-/// A resource a job uses, and the limits it got in line with.
+/// With the limits it got in line with. Its JSON is compared as text where a
+/// parked place is resumed, by other versions too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Use {
     pub name: String,
@@ -171,7 +166,6 @@ pub struct Use {
 }
 
 impl Job {
-    /// A run of `task` on this machine, as it gets in line.
     pub fn of(task: &Task, repo: &RepoConfig, machine: &MachineConfig) -> Job {
         let weight = task.weight.get().min(machine.capacity);
         let limited = |(name, amount): (&String, &NonZeroU32)| {
@@ -200,22 +194,18 @@ impl Job {
         }
     }
 
-    /// The most cores it may start with.
-    pub fn most(&self) -> u32 {
+    pub fn most_cores(&self) -> u32 {
         self.weight.min(self.capacity).max(1)
     }
 
-    /// The least cores it may start with.
-    pub fn least(&self) -> u32 {
-        self.min_weight.clamp(1, self.most())
+    pub fn least_cores(&self) -> u32 {
+        self.min_weight.clamp(1, self.most_cores())
     }
 
-    /// The cores it holds while it runs.
     pub fn cores(&self) -> u32 {
         self.granted.unwrap_or(self.weight)
     }
 
-    /// What a cancel, with or without `--kill`, sends it.
     pub fn signal_to_stop(&self, kill: bool) -> i32 {
         if kill {
             libc::SIGKILL
@@ -244,7 +234,6 @@ impl Job {
         }
     }
 
-    /// Running without its loadmaster: only its process group holds the slot.
     pub fn is_orphaned(&self) -> bool {
         self.state == JobState::Running && !self.has_owner()
     }
@@ -259,7 +248,6 @@ pub fn cores_in_use(jobs: &[Job]) -> u64 {
 
 pub struct Snapshot {
     pub jobs: Vec<Job>,
-    /// Removed just now: nobody held them.
     pub reaped: Vec<Job>,
 }
 
@@ -268,7 +256,6 @@ pub struct Queue {
     state_dir: PathBuf,
 }
 
-/// The queue of this machine, and the state directory it is in.
 pub fn open() -> Result<(PathBuf, Queue)> {
     let dir = config::state_dir()?;
     let queue = Queue::open(&dir).or_else(|e| {
@@ -279,7 +266,6 @@ pub fn open() -> Result<(PathBuf, Queue)> {
     Ok((dir, queue))
 }
 
-/// Makes a file in `state_dir`, and removes it again.
 pub fn try_writing(state_dir: &Path) -> Result<()> {
     let name = format!(".write-test-{}-{}", std::process::id(), time::now());
     let probe = state_dir.join(name);
@@ -305,7 +291,6 @@ fn make(state_dir: &Path) -> io::Result<()> {
 }
 
 impl Queue {
-    /// The queue in `state_dir`, both made if they are not there.
     pub fn open(state_dir: &Path) -> Result<Queue> {
         make(state_dir)?;
         let conn = Connection::open(state_dir.join(QUEUE_DB_FILE))?;
@@ -319,7 +304,6 @@ impl Queue {
         conn.execute_batch("PRAGMA synchronous = NORMAL")?;
         if layout(&conn)? == 0 {
             let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-            // Unless another process made it since.
             if layout(&tx)? == 0 {
                 tx.execute_batch(SCHEMA)?;
             }
@@ -331,9 +315,8 @@ impl Queue {
         })
     }
 
-    /// Changes whenever the database does: with the commits of other
-    /// connections, and with the rows this one changes.
     fn version(&self) -> Result<(i64, u64)> {
+        // It counts no commit of this connection.
         let others = self
             .conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
@@ -348,7 +331,6 @@ impl Queue {
         Ok(tx)
     }
 
-    /// Runs `f` once the jobs that nobody holds are removed, and returns them.
     fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<(T, Vec<Job>)> {
         let tx = self.begin()?;
         let (_, reaped): (Vec<Job>, Vec<Job>) = load_jobs(&tx)?.into_iter().partition(Job::is_held);
@@ -363,9 +345,8 @@ impl Queue {
         Ok((value, reaped))
     }
 
-    /// Logs the run of a job whose loadmaster was killed before it could. One
-    /// that parked it or handed it over did.
     fn log_lost(&self, job: &Job) {
+        // Its loadmaster logged it before it parked it or handed it over.
         if job.owner.is_none() {
             return;
         }
@@ -392,8 +373,6 @@ impl Queue {
         Ok(Snapshot { jobs, reaped })
     }
 
-    /// Gets in line, or takes over the place of a parked run of the same
-    /// command.
     pub fn enqueue(&self, job: &Job, owner: ProcessId) -> Result<Ticket<'_>> {
         let args = serde_json::to_string(&job.args).expect("strings are valid JSON");
         let uses = serde_json::to_string(&job.uses).expect("uses are valid JSON");
@@ -465,7 +444,6 @@ impl Queue {
         })
     }
 
-    /// Records the process group that holds the slot of job `id` too.
     pub fn record_child(&self, id: JobId, child: ProcessGroup) -> Result<()> {
         let tx = self.begin()?;
         tx.execute(
@@ -476,10 +454,8 @@ impl Queue {
         Ok(())
     }
 
-    /// Asks for job `id` to be stopped, and returns it as it was. Its loadmaster
-    /// stops it, since a sandbox may let a command signal only what it started
-    /// itself; the task of one whose loadmaster is gone is signalled from here,
-    /// and a parked one loses its place.
+    /// Leaves it to the job's loadmaster, if that is there: a sandbox may let a
+    /// command signal only what it started itself.
     pub fn stop(&self, id: JobId, kill: bool) -> Result<Option<Job>> {
         let (job, _) = self.write(|tx| {
             let Some(job) = load_jobs(tx)?.into_iter().find(|job| job.id == id) else {
@@ -503,8 +479,7 @@ impl Queue {
     }
 }
 
-/// Does what is asked of a job whose loadmaster is gone, unless that was done:
-/// a second SIGTERM can cut a task's clean-up short.
+/// Once: a second SIGTERM can cut a task's clean-up short.
 fn signal_task(tx: &Transaction, job: &Job) -> Result<()> {
     let (kill, done): (bool, bool) = tx.query_row(
         "SELECT kill, max(owner_done, signal_done) >= 0 FROM cancel_requests WHERE job = ?1",
@@ -531,11 +506,9 @@ fn signal_task(tx: &Transaction, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// A place in line, and then a slot: dropped, the job leaves the queue.
 pub struct Ticket<'q> {
     queue: &'q Queue,
     pub id: JobId,
-    /// It took over the place of a run that gave up.
     pub resumed: bool,
     held: bool,
     last: RefCell<Option<Poll>>,
@@ -543,7 +516,6 @@ pub struct Ticket<'q> {
 
 const NOT_IN_LINE: &str = "this job is no longer in the queue";
 
-/// The queue as [`Ticket::try_admit`] last read it, and what came of it.
 struct Poll {
     version: (i64, u64),
     jobs: Vec<Job>,
@@ -551,8 +523,6 @@ struct Poll {
 }
 
 impl Ticket<'_> {
-    /// Starts the job if its turn has come, and with it every other whose turn
-    /// has: they count for each other as running.
     pub fn try_admit(&self) -> Result<Admission> {
         // Most polls change nothing: they take no lock, and judge the line again
         // only if it changed.
@@ -601,7 +571,6 @@ impl Ticket<'_> {
         Ok(admission)
     }
 
-    /// Starts the job whatever the line, with its weight, which it returns.
     pub fn admit_now(&self) -> Result<u32> {
         let (cores, _) = self.queue.write(|tx| {
             let started = tx.query_row(
@@ -615,8 +584,8 @@ impl Ticket<'_> {
         Ok(cores)
     }
 
-    /// Leaves the line but keeps the place in it, unless another process started
-    /// the job meanwhile: then returns the cores it is to run with.
+    /// If another process started the job meanwhile, returns the cores it is to
+    /// run with instead.
     pub fn park(&mut self) -> Result<Option<u32>> {
         let tx = self.queue.begin()?;
         let parked = tx.execute(
@@ -639,8 +608,7 @@ impl Ticket<'_> {
         Ok(started)
     }
 
-    /// What `loadmaster cancel` asked for and this job's loadmaster has not done,
-    /// told once: whether to kill the task.
+    /// Whether to kill the task; each request is told once.
     pub fn cancel_requested(&self) -> Result<Option<bool>> {
         // Almost always there is nothing, and no lock is taken.
         let asked: bool = self.queue.conn.query_row(
@@ -664,10 +632,9 @@ impl Ticket<'_> {
         Ok(kill)
     }
 
-    /// Leaves the slot to the processes that the task left in its group.
-    /// `asked_to_stop`, called with the queue locked, forwards the last signals to
-    /// them and says whether they have had one, so that a cancel sends them no
-    /// second.
+    /// `asked_to_stop`, called with the queue locked, passes the last signals on to
+    /// what is left of the task, and says whether it has had its stop signal, of
+    /// which a cancel then sends no second.
     pub fn hand_over(mut self, asked_to_stop: impl FnOnce() -> bool) -> Result<()> {
         self.held = false;
         let tx = self.queue.begin()?;
@@ -719,8 +686,7 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
-/// How many jobs the queue in `state_dir` has, without making or changing it;
-/// `None` if there is none.
+/// Without making or changing the queue.
 pub fn inspect(state_dir: &Path) -> Result<Option<usize>> {
     let path = state_dir.join(QUEUE_DB_FILE);
     if !path.exists() {
@@ -757,7 +723,6 @@ fn check_shared(conn: &Connection, state_dir: &Path) -> Result<()> {
     }
 }
 
-/// 0 if the database was not set up yet.
 fn layout(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
 }

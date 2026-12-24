@@ -131,3 +131,9 @@ fn a_time_that_does_not_exist_is_rejected() {
         assert_eq!(output(cmd).status.code(), Some(code), "{zone} {since}");
     }
 }
+
+#[test]
+fn a_period_that_ends_before_it_starts_is_rejected() {
+    let backwards = Sandbox::new(4, "").run(&["report", "--since", "1h", "--until", "2h"]);
+    assert_eq!(backwards.status.code(), Some(125));
+}

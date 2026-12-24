@@ -7,10 +7,8 @@ use serde::Serialize;
 use crate::history::{self, CheckResult, Record};
 use crate::queue::Job;
 
-/// Fewer say too little to be called usual.
 const LEAST_RUNS: usize = 3;
 
-/// The latest checks.
 #[derive(Default)]
 pub struct Usual(pub Vec<Record>);
 
@@ -27,8 +25,8 @@ impl Usual {
         Usual(history::checks(history::read_recent(state_dir)))
     }
 
-    /// Of checks like `job`: in any worktree of its repository, but with the same
-    /// setting and arguments, since one file says little about a whole suite.
+    /// Of the same task with the same arguments, since one test file says little
+    /// about a whole suite, in any worktree of the repository.
     pub fn run_time(&self, job: &Job) -> Option<RunTime> {
         let job = Record::of(job);
         let is_alike = |check: &&Record| {

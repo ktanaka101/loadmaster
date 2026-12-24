@@ -120,7 +120,6 @@ impl Run<'_> {
         Ok(None)
     }
 
-    /// [`overloaded`] of the task's last run here.
     fn last_overloaded(&self) -> Option<f64> {
         let checkout = self.job.checkout.to_string_lossy();
         let records = history::read_recent(self.state_dir);

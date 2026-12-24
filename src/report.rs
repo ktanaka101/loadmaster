@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::config;
@@ -32,10 +32,14 @@ pub struct Args {
     json: bool,
 }
 
-/// A task that keeps this many times its cores busy uses more than it asks for.
 const OVER: f64 = 1.2;
 
 pub fn run(args: Args) -> Result<i32> {
+    let Period { since, until } = args.period;
+    ensure!(
+        until.is_none_or(|until| since < Some(until)),
+        "--until must be after --since"
+    );
     let as_json = args.json;
     let state_dir = config::state_dir()?;
     let (records, skipped_lines) = history::read(&state_dir)?;
@@ -60,12 +64,10 @@ struct Report {
     dir: Option<String>,
     args: Option<String>,
     skipped_lines: usize,
-    /// Left out: stopped with `loadmaster cancel`.
     canceled: usize,
     sections: Vec<Section>,
 }
 
-/// The checks that ran under one setting of the machine.
 #[derive(Serialize)]
 struct Section {
     mode: Mode,
@@ -77,7 +79,6 @@ struct Section {
     demand: Stacking,
     /// As they ran.
     in_use: Stacking,
-    /// The 1-minute load averages when tasks ended.
     load_average: Spread<f64>,
     cpus: Option<u32>,
     bad: Bad,
@@ -91,7 +92,6 @@ enum Mode {
     Admission,
 }
 
-/// What checks that ran at once added up to.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Stacking {
     /// The share of the time that any ran.
@@ -106,15 +106,14 @@ pub struct Spread<T> {
     pub max: Option<T>,
 }
 
-/// The checks that failed or were killed, where the CPUs were measured.
+/// The checks that failed or were killed where the CPUs were measured, and how
+/// many of them while those were [`SATURATED`].
 #[derive(Serialize)]
 struct Bad {
     measured: usize,
-    /// While they were [`SATURATED`]: the load may be why.
     saturated: usize,
 }
 
-/// The checks of a task that ran with the same setting.
 #[derive(Serialize)]
 struct Row {
     task: String,
@@ -156,7 +155,6 @@ impl<T: Copy + PartialOrd> Spread<T> {
 }
 
 impl Stacking {
-    /// Of what runs from one time until before another.
     pub fn of(ran: impl IntoIterator<Item = (u64, u64, u64)>, capacity: u64) -> Stacking {
         let mut changes: BTreeMap<u64, i64> = BTreeMap::new();
         for (start, end, weight) in ran {

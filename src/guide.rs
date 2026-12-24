@@ -67,7 +67,6 @@ weight = 4  # the CPU cores it keeps busy, which `loadmaster report` measures
 cmd = [\"npx\", \"vitest\", \"run\", \"--maxWorkers=4\"]
 ";
 
-/// The same everywhere.
 const RULES: &str = "
 Rules:
 1. Run checks only with `loadmaster run`, never the commands behind them: one outside the line \

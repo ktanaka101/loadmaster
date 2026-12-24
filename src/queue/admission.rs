@@ -55,7 +55,9 @@ pub fn explain<'a>(
         if !runs {
             let now: Vec<usize> = running.iter().chain(&measured).copied().collect();
             let admission = if job.measure_only {
-                Admission::Admitted { cores: job.most() }
+                Admission::Admitted {
+                    cores: job.most_cores(),
+                }
             } else {
                 judge(&line, i, &now, &mut starts)
             };
@@ -86,7 +88,6 @@ pub fn explain<'a>(
     admissions
 }
 
-/// The rule for job `id`, or what it runs with; `None` if it is not there.
 pub fn decide(jobs: &[Job], id: JobId, outside: Option<Outside>) -> Option<Admission> {
     let job = jobs.iter().find(|job| job.id == id)?;
     if job.state == JobState::Running {
@@ -99,8 +100,7 @@ pub fn decide(jobs: &[Job], id: JobId, outside: Option<Outside>) -> Option<Admis
     explain(counted, outside).remove(&id)
 }
 
-/// The waiting jobs to start now, together, and the cores each starts with.
-/// Measure-only jobs start by themselves.
+/// Without the measure-only jobs, which start by themselves.
 pub fn starting(jobs: &[Job], outside: Option<Outside>) -> Vec<(JobId, u32)> {
     let admissions = explain(jobs, outside);
     jobs.iter()
@@ -132,11 +132,11 @@ fn judge<'a>(line: &[Claim<'a>], at: usize, now: &[usize], starts: &mut [Start<'
         let used: u64 = holders().map(|c| c.most(dim)).sum();
         let (mut limit, mut set_by) = demand.smallest_limit(holders());
         let mut cpu_outside = None;
-        if let Some((lowered, outside)) = claim.lowered
+        if let Some((left, outside)) = claim.cores_left_by_outside
             && dim == Dim::Cpu
-            && lowered < limit
+            && left < limit
         {
-            (limit, set_by, cpu_outside) = (lowered, None, Some(outside));
+            (limit, set_by, cpu_outside) = (left, None, Some(outside));
         }
         if used + demand.least > limit {
             let held_by = holders().map(|c| c.job.into()).collect();
@@ -214,8 +214,6 @@ struct Demand<'a> {
 }
 
 impl Demand<'_> {
-    /// The smallest limit it or `others` got in line with, and whose it is if
-    /// it is smaller than its own.
     fn smallest_limit<'l, 'a: 'l>(
         &self,
         others: impl Iterator<Item = &'l Claim<'a>>,
@@ -228,20 +226,17 @@ impl Demand<'_> {
     }
 }
 
-/// A job, as the rule sees it.
 struct Claim<'a> {
     job: &'a Job,
     demands: Vec<Demand<'a>>,
-    /// The most cores that CPU busy outside the queue leaves it, if it adapts to
-    /// that.
-    lowered: Option<(u64, CpuOutside)>,
+    cores_left_by_outside: Option<(u64, CpuOutside)>,
 }
 
 impl<'a> Claim<'a> {
     fn of(job: &'a Job, outside: Option<Outside>) -> Claim<'a> {
         let (least, most) = match job.state {
             JobState::Running => (job.cores(), job.cores()),
-            _ => (job.least(), job.most()),
+            _ => (job.least_cores(), job.most_cores()),
         };
         let mut demands = vec![Demand {
             dim: Dim::Cpu,
@@ -267,14 +262,14 @@ impl<'a> Claim<'a> {
                 });
             }
         }
-        let lowered = outside.filter(|_| job.adapt_cpu).map(|outside| {
-            let left = outside.cpu_limit(job.capacity).max(job.least());
+        let cores_left_by_outside = outside.filter(|_| job.adapt_cpu).map(|outside| {
+            let left = outside.cpu_limit(job.capacity).max(job.least_cores());
             (left.into(), outside.rounded())
         });
         Claim {
             job,
             demands,
-            lowered,
+            cores_left_by_outside,
         }
     }
 
@@ -400,7 +395,6 @@ impl<'a> Start<'a> {
         self.within[&dim].saturating_sub(line[self.at].least(dim))
     }
 
-    /// The dimensions that `fitting` could fill, smallest room first.
     fn tight(&self, line: &[Claim<'a>]) -> Vec<(u64, Dim<'a>)> {
         let mut tight: Vec<(u64, Dim)> = self
             .together
@@ -429,7 +423,6 @@ impl<'a> Start<'a> {
         tracked
     }
 
-    /// The job beside X with the smallest limit on `dim`.
     fn binding<'l>(&self, line: &'l [Claim<'a>], dim: Dim) -> Option<&'l Claim<'a>> {
         self.together.get(&dim).map(|t| &line[t.binding])
     }
@@ -446,7 +439,7 @@ impl<'a> Start<'a> {
             .sets
             .entry(dim)
             .or_insert_with(|| Sets::none(states as usize));
-        for &i in &self.fitting[sets.jobs..] {
+        for &i in &self.fitting[sets.jobs_added..] {
             let takes: Vec<(&Tracked, u64)> = self
                 .tracked
                 .iter()
@@ -476,8 +469,7 @@ impl<'a> Start<'a> {
 /// For every state that a set of jobs reaches, the most of one dimension that
 /// such a set could use.
 struct Sets {
-    /// How many jobs were added.
-    jobs: usize,
+    jobs_added: usize,
     reached: Vec<usize>,
     best: Vec<Option<(u64, SetId)>>,
     top: (u64, SetId),
@@ -494,7 +486,7 @@ impl Sets {
         let mut best = vec![None; states];
         best[0] = Some((0, EMPTY));
         Sets {
-            jobs: 0,
+            jobs_added: 0,
             reached: vec![0],
             best,
             top: (0, EMPTY),
@@ -503,7 +495,7 @@ impl Sets {
     }
 
     fn add(&mut self, job: usize, takes: &[(&Tracked, u64)], most: u64, room: u64) {
-        self.jobs += 1;
+        self.jobs_added += 1;
         let with_it: Vec<(usize, u64, SetId)> = self
             .reached
             .iter()

@@ -199,7 +199,7 @@ impl From<&Job> for JudgedJob {
             state: job.into(),
             task: job.task.clone(),
             weight: job.weight,
-            min_weight: Some(job.least()),
+            min_weight: Some(job.least_cores()),
             cores: job.granted.filter(|_| job.state == JobState::Running),
             uses: job
                 .uses

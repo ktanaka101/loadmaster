@@ -44,7 +44,6 @@ pub struct Args {
 
 const MAX_WAIT_ENV: &str = "LOADMASTER_MAX_WAIT";
 
-/// EX_TEMPFAIL.
 const EXIT_GAVE_UP: i32 = 75;
 const EXIT_CANNOT_EXECUTE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
@@ -134,7 +133,6 @@ struct Run<'a> {
     task: &'a Task,
     repo: &'a RepoConfig,
     job: Job,
-    /// The command that asks for the same again.
     again: String,
     queue: &'a Queue,
     state_dir: &'a Path,
@@ -147,8 +145,7 @@ struct Run<'a> {
 enum Turn {
     Started(u32),
     GaveUp(Wait),
-    /// Asked to stop, with this signal.
-    Left(i32),
+    Left { signal: i32 },
 }
 
 impl Run<'_> {
@@ -161,12 +158,11 @@ impl Run<'_> {
         record.wait_ms = millis(self.since.elapsed());
         let cores = match turn? {
             Turn::Started(cores) => cores,
-            Turn::Left(signal) => {
+            Turn::Left { signal } => {
                 record.outcome = Outcome::Interrupted;
                 return Ok(128 + signal);
             }
             Turn::GaveUp(wait) => match ticket.park()? {
-                // Another process started it meanwhile.
                 Some(cores) => cores,
                 None => {
                     record.outcome = Outcome::GaveUp;
@@ -194,7 +190,7 @@ impl Run<'_> {
         let mut line = Line::default();
         loop {
             if let Some(signal) = self.asked_to_stop(ticket, who)? {
-                return Ok(Turn::Left(signal));
+                return Ok(Turn::Left { signal });
             }
             let wait = match ticket.try_admit()? {
                 Admission::Admitted { cores } => return Ok(Turn::Started(cores)),
@@ -203,7 +199,7 @@ impl Run<'_> {
             if self.out_of_time() {
                 // Asked to stop meanwhile, it keeps no place.
                 let stop = self.asked_to_stop(ticket, who)?;
-                return Ok(stop.map_or(Turn::GaveUp(wait), Turn::Left));
+                return Ok(stop.map_or(Turn::GaveUp(wait), |signal| Turn::Left { signal }));
             }
             if line.is_due() {
                 tell!(
@@ -233,8 +229,6 @@ impl Run<'_> {
         Ok(Some(self.job.signal_to_stop(kill)))
     }
 
-    /// "; running: #41 `e2e` for 1m02s (usually 3m10s)": who holds what it waits
-    /// for.
     fn running(&self, wait: &Wait) -> Option<String> {
         let holders = wait.holders();
         let jobs = self.queue.snapshot().ok()?.jobs;
@@ -278,10 +272,9 @@ impl Run<'_> {
         if let Some(path) = config::named_machine_config()? {
             command.env(config::CONFIG_ENV, path);
         }
-        // Of a job of the same ID, in a queue made anew since.
+        // Those of a job with the same ID, in a queue that was deleted.
         take_refusals(self.state_dir, ticket.id);
         let (state_dir, id) = (self.state_dir.to_owned(), ticket.id);
-        // On another thread, so with a connection of its own.
         let record_child = move |group| Queue::open(&state_dir)?.record_child(id, group);
         let cpu_before = cpu::time_of_children();
         let mut task = match runner::spawn(&mut command, self.task.stop_signal, record_child) {
@@ -343,7 +336,6 @@ impl Run<'_> {
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     }
 
-    /// Until the task's command exits.
     fn supervise(
         &self,
         task: &mut runner::Task,
@@ -416,7 +408,6 @@ impl Line {
     }
 }
 
-/// The machine's busy cores since `before`, on average, to one decimal.
 fn machine_busy(before: Option<cpu::Ticks>) -> Option<f64> {
     let share = cpu::Ticks::now()?.busy_since(before?)?;
     let cores = f64::from(cpu::cores()?);
@@ -466,7 +457,6 @@ fn again(args: &Args) -> String {
     display_command(&words)
 }
 
-/// Says why, and returns the exit code that a shell would.
 pub fn cannot_run(program: &str, why: &io::Error) -> i32 {
     say!("error: cannot run `{program}`: {why}");
     if why.kind() == io::ErrorKind::NotFound {

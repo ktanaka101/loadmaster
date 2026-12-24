@@ -46,9 +46,7 @@ struct Setting {
 
 type Settings = BTreeMap<String, Setting>;
 
-/// Fewer say too little of how the line behaves.
 const LEAST_CHECKS: usize = 20;
-/// Fewer say too little of the cores that a task keeps busy.
 const LEAST_RUNS: usize = 5;
 
 const ASSUMPTIONS: [&str; 6] = [
@@ -174,7 +172,6 @@ struct Medians {
     in_line_to_end_median_ms: Option<u64>,
 }
 
-/// A weight that is not what its runs kept busy.
 #[derive(Debug, PartialEq, Serialize)]
 struct Measured {
     task: String,
@@ -186,7 +183,6 @@ struct Measured {
     runs: usize,
 }
 
-/// A check in the replay.
 struct Ran<'a> {
     check: &'a Record,
     start: u64,
@@ -270,8 +266,6 @@ impl Measured {
     }
 }
 
-/// `checks` as they would have run on a machine of `capacity`, with `settings` for
-/// the tasks of `workload`.
 fn replay<'a>(
     checks: &'a [Record],
     capacity: u32,

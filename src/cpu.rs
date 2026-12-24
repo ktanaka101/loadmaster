@@ -9,7 +9,6 @@ pub fn cores() -> Option<u32> {
     u32::try_from(n).ok().filter(|&n| n > 0)
 }
 
-/// Over the last minute.
 pub fn load_average() -> Option<f64> {
     let mut load = [0.0; 1];
     // SAFETY: the buffer holds the one element requested.
@@ -41,8 +40,7 @@ pub struct Ticks {
 }
 
 impl Ticks {
-    /// The share of the time since `earlier` that the CPUs were busy; `None` if
-    /// no tick passed, or a counter wrapped.
+    /// The share of the time since `earlier`.
     pub fn busy_since(&self, earlier: Ticks) -> Option<f64> {
         let busy = self.busy.checked_sub(earlier.busy)? as f64;
         let idle = self.idle.checked_sub(earlier.idle)? as f64;

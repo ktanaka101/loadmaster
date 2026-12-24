@@ -526,8 +526,12 @@ fn may_start_with(ahead: &[Job], job: &Job, cores: u32) -> bool {
                     cores
                 }
             };
-            let least: Vec<_> = set().map(|job| (job, held(job, job.least()))).collect();
-            let mut most: Vec<_> = set().map(|job| (job, held(job, job.most()))).collect();
+            let least: Vec<_> = set()
+                .map(|job| (job, held(job, job.least_cores())))
+                .collect();
+            let mut most: Vec<_> = set()
+                .map(|job| (job, held(job, job.most_cores())))
+                .collect();
             most.push((job, cores));
             set().all(|job| job.state == Running) || !fit(&least) || fit(&most)
         })
@@ -549,7 +553,7 @@ fn every_job_starts_as_soon_as_that_is_safe_with_all_it_safely_can() {
                         continue;
                     }
                     let job = &jobs[i];
-                    let most = (job.least()..=job.most())
+                    let most = (job.least_cores()..=job.most_cores())
                         .rev()
                         .find(|&cores| may_start_with(&jobs[..i], job, cores));
                     if let Some(cores) = most {
