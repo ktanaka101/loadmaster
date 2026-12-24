@@ -1,0 +1,10 @@
+#!/bin/sh
+# A task that runs until `Sandbox::release`, for 30 s at most. Sourced (`. hold`),
+# it keeps the traps of the shell.
+name=${1:-hold}
+echo $$ > "$SANDBOX/$name.started"
+i=0
+while [ ! -e "$SANDBOX/$name.release" ] && [ $i -lt 600 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done

@@ -118,8 +118,8 @@ mod tests {
     #[test]
     fn a_point_in_time_is_a_period_ago_or_a_local_time() {
         for (text, minutes) in [("90m", 90), ("12h", 720), ("7d", 10_080), ("2w", 20_160)] {
-            let ago = now() - parse_time(text).unwrap();
-            assert_eq!(ago / 60_000, minutes, "{text}");
+            let at = parse_time(text).unwrap();
+            assert_eq!((now() - at) / 60_000, minutes, "{text}");
         }
         for (text, shown) in [
             ("2026-10-12T16:44", "2026-10-12 16:44"),

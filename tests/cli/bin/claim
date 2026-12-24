@@ -1,0 +1,25 @@
+#!/bin/sh
+# claim DB MEM CMD...: a task that holds this much besides its cores. It logs if the
+# tasks that run now hold more together than there is, and becomes CMD.
+db=$1 mem=$2
+shift 2
+checkout=${PWD##*/}
+claims=$SANDBOX/claims
+mkdir -p "$claims"
+: > "$claims/$$.$LOADMASTER_WEIGHT.$db.$mem.$checkout"
+all_cores=0 all_db=0 all_mem=0 db_here=0
+for claim in "$claims"/*; do
+    IFS=. read -r pid cores db mem where <<END
+${claim##*/}
+END
+    if ! kill -0 "$pid" 2> /dev/null; then
+        rm -f "$claim"
+        continue
+    fi
+    all_cores=$((all_cores + cores)) all_db=$((all_db + db)) all_mem=$((all_mem + mem))
+    if [ "$where" = "$checkout" ]; then db_here=$((db_here + db)); fi
+done
+if [ $all_cores -gt 8 ] || [ $all_db -gt 2 ] || [ $all_mem -gt 6 ] || [ $db_here -gt 1 ]; then
+    echo "$all_cores cores, $all_db db ($db_here in $checkout), $all_mem mem" >> "$SANDBOX/excess"
+fi
+exec "$@"

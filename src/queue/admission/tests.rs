@@ -250,8 +250,13 @@ fn a_measure_only_job_counts_wherever_it_runs() {
     assert_eq!(behind(waiting(1)), [3, 4]);
     // It may still run when job 2 starts.
     assert_eq!(behind(measured(running(4))), NONE);
-    // It starts by itself.
-    assert_eq!(starts([measured(waiting(1))]), NONE);
+    // It starts by itself, whatever runs.
+    let jobs = line([running(8), measured(waiting(1))]);
+    assert_eq!(starts_with(&jobs, None), []);
+    assert_eq!(
+        decide(&jobs, 2, None),
+        Some(Admission::Admitted { cores: 1 })
+    );
 }
 
 #[test]
@@ -293,6 +298,27 @@ fn the_jobs_beside_a_start_are_named_only_if_they_could_all_run_there() {
     assert_eq!(named([(60, 100), (60, 100)]), None);
     // and limits that differ.
     assert_eq!(named([(1, 1), (3, 6)]), None);
+}
+
+#[test]
+fn as_much_is_worked_out_exactly_as_the_protocol_says() {
+    // Only one of jobs 2 and 3 can run beside job 1, and only one of 4 and 5: that
+    // leaves job 6 what it needs of `s`, if it is worked out.
+    let is_worked_out = |[r, s]: [u32; 2]| {
+        let pair = |name, limit| [(); 2].map(|()| with(some(name, 40, limit), parked(1)));
+        let ahead = [parked(1)]
+            .into_iter()
+            .chain(pair("r", r))
+            .chain(pair("s", s));
+        starts(ahead.chain([with(some("s", s - 40, s), waiting(1))])) == [6]
+    };
+    // Room for all of `r`, and up to 64 of `s`.
+    assert!(is_worked_out([80, 64]));
+    assert!(!is_worked_out([80, 65]));
+    // Of both as long as that makes up to 4096 combinations, the least room first.
+    assert!(is_worked_out([63, 63]));
+    assert!(!is_worked_out([63, 64]));
+    assert!(is_worked_out([64, 63]));
 }
 
 /// xorshift64*

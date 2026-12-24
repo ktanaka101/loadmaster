@@ -1,41 +1,47 @@
 //! `loadmaster tune` replays this machine's checks with other settings of this
 //! repository's tasks.
 
-mod common;
-
 use std::fs;
 
-use common::*;
-use serde_json::{Value, json};
+use serde_json::json;
+
+use crate::sandbox::*;
 
 #[test]
 fn other_weights_are_replayed_beside_the_current_ones() {
-    let sandbox = Sandbox::new(4, &(task("test", 4, &["true"]) + "min_weight = 4\n"));
-    // A `test` every second, each 5 s long and keeping 1.5 cores busy.
-    let checkout = fs::canonicalize(&sandbox.repo).unwrap();
+    let sandbox = Sandbox::new(
+        4,
+        "tasks.test = { weight = 4, min_weight = 4, cmd = ['true'] }",
+    );
+    // A `test` every second, each 5 s long and keeping 1.5 cores busy, and one in
+    // ten of another repository.
     let record = |i: u32| {
+        let whose = if i % 10 == 9 {
+            "/theirs".as_ref()
+        } else {
+            &*sandbox.repo
+        };
         json!({
             "job": i, "task": "test", "weight": 4, "capacity": 4, "measure_only": false,
-            "dir": checkout, "checkout": checkout, "workload": checkout, "args": [],
+            "dir": whose, "checkout": whose, "workload": whose, "args": [],
             "outcome": "exited", "ok": true, "exit_code": 0, "signal": null, "load": null,
             "queued_at": 1_000 * i, "wait_ms": 0, "run_ms": 5_000, "cpu_ms": 7_500,
         })
     };
-    let history = |checks| {
+    let log = |checks| {
         let lines: String = (0..checks).map(|i| format!("{}\n", record(i))).collect();
-        fs::write(sandbox.state.join("history.jsonl"), lines).unwrap();
+        fs::write(sandbox.path("state/history.jsonl"), lines).unwrap();
     };
-    let tune = |sets: &[&str]| -> Value {
-        let sets = sets.iter().flat_map(|set| ["--set", set]);
-        let args: Vec<&str> = ["tune", "--json"].into_iter().chain(sets).collect();
-        serde_json::from_slice(&sandbox.run(&args).stdout).unwrap()
-    };
-    history(19);
-    assert_eq!(tune(&[])["replayed"], false);
+    log(19);
+    assert_eq!(sandbox.json("tune")["replayed"], false);
 
-    history(30);
+    log(30);
     // Taken together, whatever their order.
-    let tuned = tune(&["test.min_weight=none", "test.weight=1"]);
+    let tuned = sandbox.json("tune --set test.min_weight=none --set test.weight=1");
+    assert_eq!(
+        (&tuned["checks"], &tuned["of_this_repository"]),
+        (&json!(30), &json!(27))
+    );
     let scenario = |at: usize| {
         let scenario = &tuned["scenarios"][at];
         (
@@ -57,32 +63,26 @@ fn other_weights_are_replayed_beside_the_current_ones() {
     assert!(current.2 > measured.2 && measured.2 > yours.2, "{tuned:#}");
     assert_eq!((current.3, measured.3), (0.0, 0.0));
     assert!(yours.3 > 0.0, "{tuned:#}");
-    let text = stdout(&sandbox.run(&["tune"]));
-    assert!(
-        text.contains("[tasks.test] weight = 2, min_weight = 2"),
-        "{text}"
-    );
+    let text = sandbox.run("tune").stdout;
+    let to_paste = "[tasks.test] weight = 2, min_weight = 2";
+    assert!(text.contains(to_paste), "{text}");
 }
 
 #[test]
 fn a_change_that_no_config_could_have_is_refused() {
-    let sandbox = Sandbox::new(4, &(task("test", 8, &["true"]) + "min_weight = 8\n"));
-    for (set, is_valid) in [
-        ("test.min_weight=1", true),
-        ("test.weight=9", true),
-        ("test.weight=7", false),
-        ("test.weight=0", false),
-        ("test.cores=2", false),
-        ("nope.weight=2", false),
-        ("test", false),
+    let sandbox = Sandbox::new(
+        4,
+        "tasks.test = { weight = 8, min_weight = 8, cmd = ['true'] }",
+    );
+    for (set, code) in [
+        ("test.min_weight=1", 0),
+        ("test.weight=9", 0),
+        ("test.weight=7", 125),
+        ("test.weight=0", 125),
+        ("test.cores=2", 125),
+        ("nope.weight=2", 125),
+        ("test", 125),
     ] {
-        let output = sandbox.run(&["tune", "--set", set]);
-        let code = if is_valid { 0 } else { 125 };
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{set}: {}",
-            stderr(&output)
-        );
+        sandbox.start(&format!("tune --set {set}")).exits(code);
     }
 }

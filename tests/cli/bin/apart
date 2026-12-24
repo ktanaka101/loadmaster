@@ -1,0 +1,4 @@
+#!/usr/bin/env perl
+# Runs a command outside the process group of its task.
+setpgrp;
+exec @ARGV;

@@ -20,6 +20,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo test --release --locked --test soak -- --ignored --nocapture
+      # These load the whole machine.
+      - run: cargo test --release --locked --test cli -- --ignored --nocapture --test-threads=1
         env:
           LOADMASTER_SOAK_SECS: "30"
