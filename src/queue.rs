@@ -49,6 +49,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 // AUTOINCREMENT, so that a LOADMASTER_HELD that leaked never names a later job.
 //
+// `command`: used by no version, but those up to 0.17 select it: it can go with another
+// `LAYOUT`.
+//
 // `cancel_requests`: the strongest stop asked for and done, by the job's
 // loadmaster and by a `cancel` that signalled the task itself: -1 none, 0 the
 // task's stop signal, 1 SIGKILL.
