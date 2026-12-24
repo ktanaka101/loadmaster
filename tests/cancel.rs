@@ -45,7 +45,7 @@ fn cancels_a_waiting_job() {
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
     let report = stdout(&sandbox.run(&["report"]));
-    assert!(report.contains("left out 1 check"), "{report}");
+    assert!(report.contains("left out 1 check "), "{report}");
     assert!(!report.contains("\ntest "), "{report}");
 }
 

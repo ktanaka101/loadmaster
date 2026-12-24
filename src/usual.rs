@@ -1,7 +1,5 @@
-//! How long checks usually run, from the history log: what an agent is told
-//! to expect of the jobs it waits behind, and of its own.
+//! How long checks usually run, from the latest ones in the history log.
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
@@ -9,83 +7,46 @@ use serde::Serialize;
 use crate::history::{self, CheckResult, Record};
 use crate::queue::Job;
 
-/// Fewer passed runs than this say too little to be called usual.
+/// Fewer say too little to be called usual.
 const LEAST_RUNS: usize = 3;
 
-/// A task as it was run: its workload (its repository, whose worktrees run
-/// the same tasks; see [`crate::config::workload`]), name, weight (as it
-/// counts on the machine), `min_weight` (if fewer than its weight),
-/// resources and extra arguments. A task of another repository is another
-/// workload, though it may share the name, and a run of one file of a
-/// suite says little about the whole suite.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Setting {
-    workload: String,
-    task: String,
-    weight: u32,
-    min_weight: Option<u32>,
-    uses: BTreeMap<String, u32>,
-    args: Vec<String>,
-}
+/// The latest checks.
+#[derive(Default)]
+pub struct Usual(pub Vec<Record>);
 
-impl Setting {
-    fn of(check: &Record) -> Setting {
-        Setting {
-            workload: check.workload.clone(),
-            task: check.task.clone(),
-            weight: check.weight,
-            min_weight: check.min_weight,
-            uses: check.uses.clone(),
-            args: check.args.clone(),
-        }
-    }
-}
-
-/// How long the passed runs of a setting took.
+/// Of the runs that passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RunTime {
     pub median_ms: u64,
     pub runs: usize,
-    /// When the latest of them ended.
     pub latest_at_ms: u64,
 }
 
-/// Run times of passed checks, by setting: each setting's, sorted, and when
-/// its latest run ended.
-#[derive(Debug, Default)]
-pub struct Usual(HashMap<Setting, (Vec<u64>, u64)>);
-
 impl Usual {
     pub fn load(state_dir: &Path) -> Usual {
-        Usual::of(&history::checks(history::read_recent(state_dir)))
+        Usual(history::checks(history::read_recent(state_dir)))
     }
 
-    pub fn of(checks: &[Record]) -> Usual {
-        let mut runs: HashMap<Setting, (Vec<u64>, u64)> = HashMap::new();
-        for check in checks {
-            let (CheckResult::Passed, Some(run_ms)) = (check.result(), check.run_ms) else {
-                continue;
-            };
-            let (times, latest) = runs.entry(Setting::of(check)).or_default();
-            times.push(run_ms);
-            *latest = (*latest).max(check.ended_at());
-        }
-        for (times, _) in runs.values_mut() {
-            times.sort_unstable();
-        }
-        Usual(runs)
-    }
-
-    /// The usual run time of `job`, if it passed often enough.
+    /// Of checks like `job`: in any worktree of its repository, but with the same
+    /// setting and arguments, since one file says little about a whole suite.
     pub fn run_time(&self, job: &Job) -> Option<RunTime> {
-        let (times, latest_at) = self
+        let job = Record::of(job);
+        let is_alike = |check: &&Record| {
+            (&check.task, &check.args, &check.uses) == (&job.task, &job.args, &job.uses)
+                && (check.weight, check.min_weight) == (job.weight, job.min_weight)
+                && check.workload == job.workload
+        };
+        let passed = self
             .0
-            .get(&Setting::of(&Record::of(job)))
-            .filter(|(times, _)| times.len() >= LEAST_RUNS)?;
-        Some(RunTime {
-            median_ms: times[times.len() / 2],
+            .iter()
+            .filter(|check| check.result() == CheckResult::Passed);
+        let alike: Vec<&Record> = passed.filter(is_alike).collect();
+        let mut times: Vec<u64> = alike.iter().filter_map(|check| check.run_ms).collect();
+        times.sort_unstable();
+        (times.len() >= LEAST_RUNS).then_some(RunTime {
+            median_ms: *times.get(times.len() / 2)?,
             runs: times.len(),
-            latest_at_ms: *latest_at,
+            latest_at_ms: alike.iter().map(|check| check.ended_at()).max()?,
         })
     }
 }
@@ -93,19 +54,6 @@ impl Usual {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn passed(job: i64, task: &str, weight: u32, run_ms: u64) -> Record {
-        Record {
-            job,
-            task: task.to_owned(),
-            weight,
-            workload: "/repo".to_owned(),
-            queued_at: 1_000 * job as u64,
-            run_ms: Some(run_ms),
-            ok: Some(true),
-            ..Record::default()
-        }
-    }
 
     #[test]
     fn the_usual_run_time_is_the_median_of_passed_runs_of_one_setting() {
@@ -115,44 +63,58 @@ mod tests {
             task: "test".to_owned(),
             weight,
             min_weight: weight,
-            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
             ..Job::default()
         };
-        let mut checks: Vec<Record> = [9_000, 1_000, 3_000, 5_000]
-            .iter()
-            .enumerate()
-            .map(|(i, &ms)| passed(i as i64, "test", 4, ms))
-            .collect();
-        // A failed run, runs of another weight, of one file and of another
-        // checkout, do not count.
-        checks.push(Record {
-            ok: Some(false),
-            exit_code: Some(1),
-            ..passed(10, "test", 4, 60_000)
-        });
-        checks.extend((20..25).map(|job| passed(job, "test", 2, 100)));
-        checks.extend((30..35).map(|job| Record {
-            args: vec!["a.test.ts".to_owned()],
-            ..passed(job, "test", 4, 10)
-        }));
-        checks.extend((40..45).map(|job| Record {
-            workload: "/other".to_owned(),
-            ..passed(job, "test", 4, 77)
-        }));
-        let usual = Usual::of(&checks);
-        let full = usual.run_time(&job(4, &[])).unwrap();
-        assert_eq!((full.median_ms, full.runs), (5_000, 4));
-        // The first got in line at 0 and ran 9 s: it ended last.
-        assert_eq!(full.latest_at_ms, 9_000);
-        let median = |job: &Job| usual.run_time(job).map(|run| run.median_ms);
-        assert_eq!(median(&job(2, &[])), Some(100));
-        assert_eq!(median(&job(4, &["a.test.ts"])), Some(10));
-        // Too few runs, or none.
-        assert_eq!(Usual::of(&checks[..2]).run_time(&job(4, &[])), None);
-        let lint = Job {
-            task: "lint".to_owned(),
-            ..job(1, &[])
+        let passed = |queued_at, run_ms| Record {
+            queued_at,
+            run_ms: Some(run_ms),
+            ok: Some(true),
+            ..Record::of(&job(4, &[]))
         };
-        assert_eq!(median(&lint), None);
+        // The first got in line first and ended last.
+        let mut checks = vec![
+            passed(0, 9_000),
+            passed(1_000, 1_000),
+            passed(2_000, 3_000),
+            passed(3_000, 5_000),
+        ];
+        let others = [
+            Record {
+                ok: Some(false),
+                ..passed(0, 1)
+            },
+            Record {
+                workload: "/other".to_owned(),
+                ..passed(0, 1)
+            },
+            Record {
+                task: "lint".to_owned(),
+                ..passed(0, 1)
+            },
+            Record {
+                weight: 2,
+                ..passed(0, 2)
+            },
+            Record {
+                args: vec!["a.test.ts".to_owned()],
+                ..passed(0, 3)
+            },
+        ];
+        for other in &others {
+            checks.extend(vec![other.clone(); 5]);
+        }
+        let usual = Usual(checks);
+        let expected = RunTime {
+            median_ms: 5_000,
+            runs: 4,
+            latest_at_ms: 9_000,
+        };
+        assert_eq!(usual.run_time(&job(4, &[])), Some(expected));
+        let median = |job: &Job| usual.run_time(job).map(|run| run.median_ms);
+        assert_eq!(median(&job(2, &[])), Some(2));
+        assert_eq!(median(&job(4, &["a.test.ts"])), Some(3));
+        assert_eq!(median(&job(3, &[])), None);
+        assert_eq!(Usual(usual.0[..2].to_vec()).run_time(&job(4, &[])), None);
     }
 }

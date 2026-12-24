@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{Job, PARK_TTL};
+use crate::time::parse_time;
 
 /// Enough of the log's end for the usual run times and the latest checks.
 const RECENT_BYTES: u64 = 4 << 20;
@@ -90,6 +91,26 @@ pub struct Record {
     pub uses: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, Limit>,
+}
+
+/// Which checks to look at.
+#[derive(Default, clap::Args)]
+pub struct Period {
+    /// Only checks that got in line from this time on: a period ago (12h,
+    /// 7d, 2w) or a local time (2026-10-12T16:44, 2026-10-12)
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    pub since: Option<u64>,
+
+    /// Only checks that got in line before this time, given like --since
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    pub until: Option<u64>,
+}
+
+impl Period {
+    pub fn has(&self, check: &Record) -> bool {
+        self.since.is_none_or(|since| since <= check.queued_at)
+            && self.until.is_none_or(|until| check.queued_at < until)
+    }
 }
 
 /// How a check ended, for whoever asked for it.

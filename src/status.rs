@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use crate::config::{self, MachineConfig};
 use crate::cpu;
-use crate::history::{self, CheckResult, Record};
+use crate::history::{CheckResult, Record};
 use crate::json::{Cpu, Ended, FORMAT, JobStatus, Resource, State, Status};
 use crate::process::describe_group;
 use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL, PROTOCOL, Snapshot};
@@ -56,8 +56,7 @@ impl Status {
             queue.outside_for(&jobs)?
         };
         let mut admissions = queue::explain(&jobs, outside);
-        let checks = history::checks(history::read_recent(&state_dir));
-        let usual = Usual::of(&checks);
+        let usual = Usual::load(&state_dir);
         Ok(Status {
             format: FORMAT,
             protocol: PROTOCOL,
@@ -71,7 +70,7 @@ impl Status {
             load_average: cpu::load_average(),
             resources: resources(&jobs, &machine),
             reclaimed: reaped.len(),
-            recent: here.map_or_else(Vec::new, |here| ended_lately(&checks, here, &jobs)),
+            recent: here.map_or_else(Vec::new, |here| ended_lately(&usual.0, here, &jobs)),
             jobs: jobs
                 .iter()
                 .map(|job| JobStatus {

@@ -1,31 +1,23 @@
-//! `loadmaster report`: what the history log says about the checks that ran,
-//! so a user can tell whether admission helps on their machine.
-//!
-//! Runs are grouped by machine setting (measure-only or admission, and the
-//! capacity), so a measure-only baseline can be compared with admission.
+//! `loadmaster report`: what the history log says of the checks that ran. Those
+//! that only recorded (measure-only) are a baseline for the others.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+use serde::Serialize;
 
 use crate::config;
 use crate::cpu;
-use crate::history::{self, CheckResult, Record};
+use crate::history::{self, CheckResult, Period, Record};
 use crate::run::SATURATED;
-use crate::time::{format_ms, format_time, parse_time};
-use crate::words::print;
+use crate::time::{format_ms, format_time};
+use crate::words::{count, format_uses, print, table};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Only checks that got in line from this time on: a period ago (12h,
-    /// 7d, 2w) or a local time (2026-10-12T16:44, 2026-10-12)
-    #[arg(long, value_name = "TIME", value_parser = parse_time)]
-    since: Option<u64>,
-
-    /// Only checks that got in line before this time, given like --since
-    #[arg(long, value_name = "TIME", value_parser = parse_time)]
-    until: Option<u64>,
+    #[command(flatten)]
+    period: Period,
 
     /// Only checks run from a directory whose path contains TEXT, e.g. a
     /// project name shared by its worktrees
@@ -40,933 +32,583 @@ pub struct Args {
     json: bool,
 }
 
+/// A task that keeps this many times its cores busy uses more than it asks for.
+const OVER: f64 = 1.2;
+
 pub fn run(args: Args) -> Result<i32> {
+    let as_json = args.json;
     let state_dir = config::state_dir()?;
-    let (records, unreadable) = history::read(&state_dir)?;
-    if let (Some(since), Some(until)) = (args.since, args.until)
-        && until <= since
-    {
-        bail!("--until must be after --since");
-    }
-    let options = Options {
-        source: &history::path(&state_dir),
-        since: args.since,
-        until: args.until,
-        dir: args.dir.as_deref(),
-        args: args.args.as_deref(),
-        unreadable,
-        cpus: cpu::cores(),
+    let (records, skipped_lines) = history::read(&state_dir)?;
+    let report = Report {
+        history: history::path(&state_dir).display().to_string(),
+        skipped_lines,
+        ..Report::of(history::checks(records), args, cpu::cores())
     };
-    if args.json {
-        print(&format!("{:#}\n", json(records, &options)));
+    if as_json {
+        print(&format!("{:#}\n", serde_json::to_value(&report)?));
     } else {
-        print(&render(records, &options));
+        print(&report.lines());
     }
     Ok(0)
 }
 
-/// How the weights of checks running at once stacked up over time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Default, Serialize)]
+struct Report {
+    history: String,
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    dir: Option<String>,
+    args: Option<String>,
+    skipped_lines: usize,
+    /// Left out: stopped with `loadmaster cancel`.
+    canceled: usize,
+    sections: Vec<Section>,
+}
+
+/// The checks that ran under one setting of the machine.
+#[derive(Serialize)]
+struct Section {
+    mode: Mode,
+    capacity: u32,
+    checks: usize,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    /// As if each had started when it got in line, and run as long as it did.
+    demand: Stacking,
+    /// As they ran.
+    in_use: Stacking,
+    /// The 1-minute load averages when tasks ended.
+    load_average: Spread<f64>,
+    cpus: Option<u32>,
+    bad: Bad,
+    tasks: Vec<Row>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    MeasureOnly,
+    Admission,
+}
+
+/// What checks that ran at once added up to.
+#[derive(Debug, PartialEq, Serialize)]
 pub struct Stacking {
-    /// Time during which at least one check was running.
-    pub busy_ms: u64,
-    /// The part of `busy_ms` in which their weights exceeded the capacity.
-    pub over_ms: u64,
-    /// The largest total weight at any moment.
+    /// The share of the time that any ran.
+    pub over_capacity: f64,
     pub peak: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Overlap {
-    /// As if each check had started the moment it got in line. Runs under
-    /// contention would have taken longer, so this is an underestimate.
-    pub demand: Stacking,
-    /// As the checks really ran.
-    pub in_use: Stacking,
+#[derive(Debug, Serialize)]
+pub struct Spread<T> {
+    pub median: Option<T>,
+    pub p90: Option<T>,
+    pub max: Option<T>,
 }
 
-/// Replays the checks whose run time is known, twice: as demanded and as run.
-/// The time a task's leftover processes kept its slot is not known, so it is
-/// not counted.
-pub fn overlap(checks: &[Record], capacity: u32) -> Overlap {
-    let ran: Vec<(&Record, u64)> = checks.iter().filter_map(|c| Some((c, c.run_ms?))).collect();
-    let demand = ran
-        .iter()
-        .map(|&(c, run)| (c.queued_at, c.queued_at + run, c.weight));
-    // What each held: its weight, or the fewer cores it started with.
-    let in_use = ran.iter().map(|&(c, run)| {
-        let start = c.queued_at + c.wait_ms;
-        (start, start + run, c.cores())
-    });
-    Overlap {
-        demand: stacking(demand, capacity),
-        in_use: stacking(in_use, capacity),
-    }
+/// The checks that failed or were killed, where the CPUs were measured.
+#[derive(Serialize)]
+struct Bad {
+    measured: usize,
+    /// While they were [`SATURATED`]: the load may be why.
+    saturated: usize,
 }
 
-/// Sweeps half-open intervals `(start, end, weight)`.
-fn stacking(intervals: impl Iterator<Item = (u64, u64, u32)>, capacity: u32) -> Stacking {
-    let mut changes: BTreeMap<u64, i64> = BTreeMap::new();
-    for (start, end, weight) in intervals.filter(|&(start, end, _)| end > start) {
-        *changes.entry(start).or_default() += i64::from(weight);
-        *changes.entry(end).or_default() -= i64::from(weight);
-    }
-    let mut result = Stacking::default();
-    let mut level = 0u64;
-    let mut since = 0u64;
-    for (at, delta) in changes {
-        if level > 0 {
-            result.busy_ms += at - since;
+/// The checks of a task that ran with the same setting.
+#[derive(Serialize)]
+struct Row {
+    task: String,
+    weight: u32,
+    min_weight: Option<u32>,
+    uses: BTreeMap<String, u32>,
+    checks: usize,
+    passed: usize,
+    failed: usize,
+    killed: usize,
+    left_line: usize,
+    not_run: usize,
+    /// The cores that those that passed kept busy.
+    cores: Spread<f64>,
+    /// Their 90th percentile is [`OVER`] the weight.
+    over_weight: bool,
+    /// How many of them kept [`OVER`] the cores they got busy.
+    over_grant: Option<usize>,
+    /// Of those that passed.
+    run_ms: Spread<u64>,
+    wait_ms: Spread<u64>,
+}
+
+impl<T: Copy + PartialOrd> Spread<T> {
+    /// By nearest rank.
+    pub fn of(values: impl IntoIterator<Item = T>) -> Spread<T> {
+        let mut sorted: Vec<T> = values.into_iter().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let at = |share: f64| {
+            let rank = (share * sorted.len() as f64).ceil() as usize;
+            sorted.get(rank.saturating_sub(1)).copied()
+        };
+        Spread {
+            median: at(0.5),
+            p90: at(0.9),
+            max: at(1.0),
         }
-        if level > u64::from(capacity) {
-            result.over_ms += at - since;
-        }
-        level = level.saturating_add_signed(delta);
-        result.peak = result.peak.max(level);
-        since = at;
     }
-    result
 }
 
-/// Nearest-rank percentile of an unsorted sample.
-pub fn percentile<T: Copy + PartialOrd>(values: &[T], p: f64) -> Option<T> {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let rank = (p * sorted.len() as f64).ceil() as usize;
-    sorted.get(rank.max(1) - 1).copied()
-}
-
-pub struct Options<'a> {
-    pub source: &'a Path,
-    /// Only checks that got in line at or after this time (Unix ms).
-    pub since: Option<u64>,
-    /// Only checks that got in line before this time (Unix ms).
-    pub until: Option<u64>,
-    /// Only checks run from a directory whose path contains this.
-    pub dir: Option<&'a str>,
-    /// Only checks with an extra argument that contains this.
-    pub args: Option<&'a str>,
-    /// Lines of the log that could not be read.
-    pub unreadable: usize,
-    pub cpus: Option<u32>,
-}
-
-/// The checks `options` keep, and those of them stopped with `loadmaster
-/// cancel`, which are left out of the counts.
-fn selected(records: Vec<Record>, options: &Options) -> (Vec<Record>, Vec<Record>) {
-    let (canceled, checks): (Vec<Record>, Vec<Record>) = history::checks(records)
-        .into_iter()
-        .filter(|c| options.since.is_none_or(|since| c.queued_at >= since))
-        .filter(|c| options.until.is_none_or(|until| c.queued_at < until))
-        .filter(|c| options.dir.is_none_or(|dir| c.dir.contains(dir)))
-        .filter(|c| {
-            options
-                .args
-                .is_none_or(|text| c.args.iter().any(|a| a.contains(text)))
-        })
-        .partition(|c| c.result() == CheckResult::Canceled);
-    (checks, canceled)
-}
-
-/// Measure-only first: it is the baseline to compare against.
-fn sections(checks: Vec<Record>) -> BTreeMap<(bool, u32), Vec<Record>> {
-    let mut sections: BTreeMap<(bool, u32), Vec<Record>> = BTreeMap::new();
-    for check in checks {
-        sections
-            .entry((!check.measure_only, check.capacity))
-            .or_default()
-            .push(check);
-    }
-    sections
-}
-
-/// The report as JSON, for tools: what the text says, as data.
-pub fn json(records: Vec<Record>, options: &Options) -> serde_json::Value {
-    use serde_json::json;
-    let (checks, canceled) = selected(records, options);
-    let sections: Vec<serde_json::Value> = sections(checks)
-        .iter()
-        .map(|((admission, capacity), checks)| {
-            let o = overlap(checks, *capacity);
-            let share = |s: Stacking| s.over_ms as f64 / s.busy_ms.max(1) as f64;
-            let loads: Vec<f64> = checks.iter().filter_map(|c| c.load).collect();
-            json!({
-                "mode": if *admission { "admission" } else { "measure_only" },
-                "capacity": capacity,
-                "checks": checks.len(),
-                "from_ms": checks.iter().map(|c| c.queued_at).min(),
-                "to_ms": checks.iter().map(Record::ended_at).max(),
-                "demand": {"over_capacity": share(o.demand), "peak": o.demand.peak},
-                "in_use": {"over_capacity": share(o.in_use), "peak": o.in_use.peak},
-                "load_average": {"median": percentile(&loads, 0.5), "p90": percentile(&loads, 0.9)},
-                "tasks": rows(checks).iter().map(|r| json!({
-                    "task": r.task,
-                    "weight": r.weight,
-                    "min_weight": r.min_weight,
-                    "uses": r.uses,
-                    "checks": r.checks,
-                    "passed": r.passed,
-                    "failed": r.failed,
-                    "killed": r.killed,
-                    "left_line": r.left_line,
-                    "not_run": r.not_run,
-                    "cores": {"median": r.cores_median, "p90": r.cores_p90},
-                    "over_weight": r.over_weight,
-                    "over_grant": r.over_grant,
-                    "run_ms": {"median": r.run_median_ms, "p90": r.run_p90_ms},
-                    "wait_ms": {"median": r.wait_median_ms, "p90": r.wait_p90_ms, "max": r.wait_max_ms},
-                })).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({
-        "history": options.source.display().to_string(),
-        "since_ms": options.since,
-        "until_ms": options.until,
-        "dir": options.dir,
-        "args": options.args,
-        "skipped_lines": options.unreadable,
-        "canceled": canceled.len(),
-        "sections": sections,
-    })
-}
-
-/// The whole report, as printed by `loadmaster report`.
-pub fn render(records: Vec<Record>, options: &Options) -> String {
-    let (checks, canceled) = selected(records, options);
-    let mut out = format!("history: {}\n", options.source.display());
-    match (options.since, options.until) {
-        (Some(since), Some(until)) => {
-            out += &format!(
-                "only checks that got in line from {} and before {}\n",
-                format_time(since),
-                format_time(until)
-            );
+impl Stacking {
+    /// Of what runs from one time until before another.
+    pub fn of(ran: impl IntoIterator<Item = (u64, u64, u64)>, capacity: u64) -> Stacking {
+        let mut changes: BTreeMap<u64, i64> = BTreeMap::new();
+        for (start, end, weight) in ran {
+            *changes.entry(start).or_default() += weight.cast_signed();
+            *changes.entry(end).or_default() -= weight.cast_signed();
         }
-        (Some(since), None) => {
+        let (mut busy, mut over, mut peak) = (0, 0, 0);
+        let (mut level, mut since) = (0u64, 0);
+        for (at, change) in changes {
+            if level > 0 {
+                busy += at - since;
+            }
+            if level > capacity {
+                over += at - since;
+            }
+            level = level.saturating_add_signed(change);
+            peak = peak.max(level);
+            since = at;
+        }
+        Stacking {
+            over_capacity: over as f64 / busy.max(1) as f64,
+            peak,
+        }
+    }
+}
+
+impl Report {
+    fn of(checks: Vec<Record>, args: Args, cpus: Option<u32>) -> Report {
+        let has = |text: &Option<String>, within: &[String]| {
+            let text = text.as_deref();
+            text.is_none_or(|text| within.iter().any(|one| one.contains(text)))
+        };
+        let (canceled, checks): (Vec<Record>, Vec<Record>) = checks
+            .into_iter()
+            .filter(|check| args.period.has(check))
+            .filter(|check| has(&args.dir, std::slice::from_ref(&check.dir)))
+            .filter(|check| has(&args.args, &check.args))
+            .partition(|check| check.result() == CheckResult::Canceled);
+        let mut sections: BTreeMap<(Mode, u32), Vec<Record>> = BTreeMap::new();
+        for check in checks {
+            let mode = if check.measure_only {
+                Mode::MeasureOnly
+            } else {
+                Mode::Admission
+            };
+            sections
+                .entry((mode, check.capacity))
+                .or_default()
+                .push(check);
+        }
+        let section = |((mode, capacity), checks): (_, Vec<Record>)| {
+            Section::of(mode, capacity, &checks, cpus)
+        };
+        Report {
+            since_ms: args.period.since,
+            until_ms: args.period.until,
+            dir: args.dir,
+            args: args.args,
+            canceled: canceled.len(),
+            sections: sections.into_iter().map(section).collect(),
+            ..Report::default()
+        }
+    }
+
+    fn lines(&self) -> String {
+        let mut out = format!("history: {}\n", self.history);
+        if let Some(since) = self.since_ms {
             out += &format!("only checks that got in line from {}\n", format_time(since));
         }
-        (None, Some(until)) => {
+        if let Some(until) = self.until_ms {
             out += &format!(
                 "only checks that got in line before {}\n",
                 format_time(until)
             );
         }
-        (None, None) => {}
+        if let Some(dir) = &self.dir {
+            out += &format!("only checks run from directories containing `{dir}`\n");
+        }
+        if let Some(text) = &self.args {
+            out += &format!("only checks with an argument containing `{text}`\n");
+        }
+        if self.skipped_lines > 0 {
+            out += &format!(
+                "skipped {}: cut short, or written by loadmaster 0.15 or before\n",
+                count(self.skipped_lines, "line")
+            );
+        }
+        if self.canceled > 0 {
+            out += &format!(
+                "left out {} stopped with `loadmaster cancel`\n",
+                count(self.canceled, "check")
+            );
+        }
+        if self.sections.is_empty() {
+            return out + "no checks\n";
+        }
+        for section in &self.sections {
+            out += "\n";
+            out += &section.lines();
+        }
+        out += "\nA check is one request, with its re-runs after exit code 75. KILLED: by a \
+                signal while it ran\n(usually a timeout), or its loadmaster was. LEFT LINE: \
+                stopped before it started, or gave up and\nwas not run again. NOT RUN: could not \
+                start. CORES: kept busy by the checks that passed; RUN:\ntheirs. WAIT: from \
+                getting in line to starting, or to leaving it.\n";
+        let mut rows = self.sections.iter().flat_map(|section| &section.tasks);
+        if rows.clone().any(|row| row.over_grant.unwrap_or(0) > 0) {
+            out += &format!(
+                "OVER: how many kept more than {OVER} times the cores they got busy: the task \
+                 does not size itself by\nLOADMASTER_WEIGHT, or its weight is too low.\n"
+            );
+        }
+        if rows.any(|row| row.over_weight) {
+            out += &format!(
+                "!: at least a tenth of its checks kept more than {OVER} times its weight busy: \
+                 raise the weight.\n"
+            );
+        }
+        out
     }
-    if let Some(dir) = options.dir {
-        out += &format!("only checks run from directories containing `{dir}`\n");
-    }
-    if let Some(text) = options.args {
-        out += &format!("only checks with an argument containing `{text}`\n");
-    }
-    if options.unreadable > 0 {
-        out += &format!(
-            "skipped {} line(s) that are not records of this version's format (cut short, \
-             or written by an older version)\n",
-            options.unreadable
-        );
-    }
-    if !canceled.is_empty() {
-        out += &format!(
-            "left out {} check(s) stopped with `loadmaster cancel`\n",
-            canceled.len()
-        );
-    }
-    if checks.is_empty() {
-        out += if options.since.is_some() || options.until.is_some() {
-            "no checks in this period\n"
-        } else if options.dir.is_some() && options.args.is_some() {
-            "no such checks\n"
-        } else if options.dir.is_some() {
-            "no checks run from such directories\n"
-        } else if options.args.is_some() {
-            "no checks with such arguments\n"
-        } else {
-            "no checks recorded yet\n"
+}
+
+impl Section {
+    fn of(mode: Mode, capacity: u32, checks: &[Record], cpus: Option<u32>) -> Section {
+        let ran = || {
+            checks
+                .iter()
+                .filter_map(|check| Some((check, check.run_ms?)))
         };
-        return out;
-    }
-
-    let mut flagged = Flags::default();
-    for ((admission, capacity), checks) in &sections(checks) {
-        out += "\n";
-        let (text, flags) = section(!admission, *capacity, checks, options.cpus);
-        out += &text;
-        flagged.weight |= flags.weight;
-        flagged.grant |= flags.grant;
-    }
-    out += "\nA check is one request, re-runs after exit code 75 included. KILLED: ended by a \
-            signal while it\nran (usually a timeout) or loadmaster was killed meanwhile. \
-            LEFT LINE: stopped before it started\n(a timeout or interrupt while waiting, or \
-            it gave up and was not re-run). NOT RUN: could not\nbe started. CORES: CPU time / \
-            run time of passed checks. RUN: passed checks. WAIT: from first\ngetting in line \
-            to starting (or to the end, if it never started).\n";
-    if flagged.grant {
-        out += &format!(
-            "OVER: passed checks that kept more than {OVER_WEIGHT} times the cores they got \
-             busy (their weight,\nor fewer while CPU was busy outside the queue): they do not \
-             size themselves by LOADMASTER_WEIGHT,\nor their weight is too low.\n"
-        );
-    }
-    if flagged.weight {
-        out += &format!(
-            "!: at least a tenth of the runs kept more than {OVER_WEIGHT} times their weight in \
-             cores busy:\nthey use more than their slot accounts for; raise the weight.\n"
-        );
-    }
-    out
-}
-
-/// CORES P90 above this many times the weight is flagged: the task often
-/// keeps more cores busy than its slot accounts for. So is a check that kept
-/// more than this many times the cores it got busy.
-const OVER_WEIGHT: f64 = 1.2;
-
-/// What a table flags: tasks that often use more cores than their weight,
-/// and checks that used more than they got.
-#[derive(Default, Clone, Copy)]
-struct Flags {
-    weight: bool,
-    grant: bool,
-}
-
-/// One section of the report, and whether its table flags a task.
-fn section(
-    measure_only: bool,
-    capacity: u32,
-    checks: &[Record],
-    cpus: Option<u32>,
-) -> (String, Flags) {
-    let mode = if measure_only {
-        "measure-only"
-    } else {
-        "admission"
-    };
-    let first = checks.iter().map(|c| c.queued_at).min().unwrap_or(0);
-    let last = checks.iter().map(Record::ended_at).max().unwrap_or(0);
-    let mut out = format!(
-        "== {mode} (capacity {capacity}): {} check(s), {} to {}\n",
-        checks.len(),
-        format_time(first),
-        format_time(last)
-    );
-    let o = overlap(checks, capacity);
-    let share = |s: Stacking| 100.0 * s.over_ms as f64 / s.busy_ms.max(1) as f64;
-    if measure_only && o.in_use.busy_ms > 0 {
-        out += &format!(
-            "weight in use: above capacity {:.0}% of the time checks ran, peak {}\n",
-            share(o.in_use),
-            o.in_use.peak
-        );
-    } else if o.demand.busy_ms > 0 {
-        out += &format!(
-            "demand: above capacity {:.0}% of the time checks ran, peak {} \
-             (held back by loadmaster; in use peaked at {})\n",
-            share(o.demand),
-            o.demand.peak,
-            o.in_use.peak
-        );
-    }
-    let loads: Vec<f64> = checks.iter().filter_map(|c| c.load).collect();
-    if let (Some(median), Some(p90)) = (percentile(&loads, 0.5), percentile(&loads, 0.9)) {
-        let cpus = cpus.map_or(String::new(), |n| format!(" ({n} CPUs)"));
-        out += &format!("load average when tasks ended: median {median:.1}, p90 {p90:.1}{cpus}\n");
-    }
-    out += &saturated_line(checks, cpus);
-    out += "\n";
-    let (table, flags) = task_table(checks);
-    out += &table;
-    (out, flags)
-}
-
-/// How many of the checks that failed or were killed ran while the machine's
-/// CPUs were nearly all busy, inside the queue or outside it: those may have
-/// failed from the load rather than the code.
-fn saturated_line(checks: &[Record], cpus: Option<u32>) -> String {
-    let Some(cpus) = cpus else {
-        return String::new();
-    };
-    let bad: Vec<&Record> = checks
-        .iter()
-        .filter(|c| matches!(c.result(), CheckResult::Failed | CheckResult::Killed))
-        .filter(|c| c.machine_busy.is_some())
-        .collect();
-    if bad.is_empty() {
-        return String::new();
-    }
-    let saturated = bad
-        .iter()
-        .filter(|c| {
-            c.machine_busy
-                .is_some_and(|b| b >= SATURATED * f64::from(cpus))
-        })
-        .count();
-    format!(
-        "failed or killed with the CPUs {:.0}% busy or more while they ran: {saturated} of {}\n",
-        SATURATED * 100.0,
-        bad.len()
-    )
-}
-
-/// A task with one weight, one least it may start with, and one set of
-/// resources: a row of the table.
-type Setting<'a> = (&'a str, u32, Option<u32>, &'a BTreeMap<String, u32>);
-
-/// One row of the per-task table: a task with one setting, and how its
-/// checks fared. The table and `report --json` both show these.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub task: String,
-    pub weight: u32,
-    /// The least it may start with, if fewer than its weight.
-    pub min_weight: Option<u32>,
-    pub uses: BTreeMap<String, u32>,
-    pub checks: usize,
-    pub passed: usize,
-    pub failed: usize,
-    pub killed: usize,
-    pub left_line: usize,
-    pub not_run: usize,
-    /// The cores its passed runs kept busy: median and 90th percentile.
-    pub cores_median: Option<f64>,
-    pub cores_p90: Option<f64>,
-    /// Whether the 90th percentile is above [`OVER_WEIGHT`] times its weight.
-    pub over_weight: bool,
-    /// Passed runs that kept more than [`OVER_WEIGHT`] times the cores they
-    /// got busy; `None` if none was measured.
-    pub over_grant: Option<usize>,
-    pub run_median_ms: Option<u64>,
-    pub run_p90_ms: Option<u64>,
-    pub wait_median_ms: Option<u64>,
-    pub wait_p90_ms: Option<u64>,
-    pub wait_max_ms: Option<u64>,
-}
-
-/// The rows of `checks`, one per setting of a task: during a switch-over,
-/// old branches run it with another weight or other resources.
-pub fn rows(checks: &[Record]) -> Vec<Row> {
-    let mut by_task: BTreeMap<Setting, Vec<&Record>> = BTreeMap::new();
-    for check in checks {
-        by_task
-            .entry((&check.task, check.weight, check.min_weight, &check.uses))
-            .or_default()
-            .push(check);
-    }
-    by_task
-        .into_iter()
-        .map(|((task, weight, min_weight, uses), checks)| {
-            let count = |result| checks.iter().filter(|c| c.result() == result).count();
-            let passed = || checks.iter().filter(|c| c.result() == CheckResult::Passed);
-            let runs: Vec<u64> = passed().filter_map(|c| c.run_ms).collect();
-            let measured: Vec<(f64, u32)> = passed()
-                .filter_map(|c| Some((c.cores_busy()?, c.cores())))
-                .collect();
-            let cores: Vec<f64> = measured.iter().map(|&(cores, _)| cores).collect();
-            let cores_p90 = percentile(&cores, 0.9);
-            let waits: Vec<u64> = checks.iter().map(|c| c.wait_ms).collect();
-            Row {
-                task: task.to_owned(),
-                weight,
-                min_weight,
-                uses: uses.clone(),
-                checks: checks.len(),
-                passed: count(CheckResult::Passed),
-                failed: count(CheckResult::Failed),
-                killed: count(CheckResult::Killed),
-                left_line: count(CheckResult::LeftLine),
-                not_run: count(CheckResult::NotRun),
-                cores_median: percentile(&cores, 0.5),
-                cores_p90,
-                over_weight: cores_p90.is_some_and(|c| c > OVER_WEIGHT * f64::from(weight)),
-                // Each against the cores it got.
-                over_grant: (!measured.is_empty()).then(|| {
-                    measured
-                        .iter()
-                        .filter(|&&(cores, got)| cores > OVER_WEIGHT * f64::from(got))
-                        .count()
-                }),
-                run_median_ms: percentile(&runs, 0.5),
-                run_p90_ms: percentile(&runs, 0.9),
-                wait_median_ms: percentile(&waits, 0.5),
-                wait_p90_ms: percentile(&waits, 0.9),
-                wait_max_ms: waits.iter().copied().max(),
-            }
-        })
-        .collect()
-}
-
-/// The per-task table, and what it flags.
-fn task_table(checks: &[Record]) -> (String, Flags) {
-    let header = [
-        "TASK",
-        "WEIGHT",
-        "USES",
-        "CORES MED",
-        "CORES P90",
-        "OVER",
-        "CHECKS",
-        "PASSED",
-        "FAILED",
-        "KILLED",
-        "LEFT LINE",
-        "NOT RUN",
-        "RUN MED",
-        "RUN P90",
-        "WAIT MED",
-        "WAIT P90",
-        "WAIT MAX",
-    ];
-    let mut rows = vec![header.map(String::from).to_vec()];
-    let mut flags = Flags::default();
-    let ms = |ms: Option<u64>| ms.map_or("-".to_owned(), format_ms);
-    for row in self::rows(checks) {
-        flags.weight |= row.over_weight;
-        flags.grant |= row.over_grant.is_some_and(|n| n > 0);
-        rows.push(vec![
-            row.task.clone(),
-            match row.min_weight {
-                Some(least) => format!("{} (from {least})", row.weight),
-                None => row.weight.to_string(),
+        let demand = ran().map(|(check, run)| {
+            let asked = check.queued_at;
+            (asked, asked + run, check.weight.into())
+        });
+        let in_use = ran().map(|(check, _)| {
+            let started = check.queued_at + check.wait_ms;
+            (started, check.ended_at(), check.cores().into())
+        });
+        let bad = || {
+            let is_bad = |check: &&Record| {
+                matches!(check.result(), CheckResult::Failed | CheckResult::Killed)
+            };
+            let bad = checks.iter().filter(is_bad);
+            bad.filter_map(|check| Some(check.machine_busy? / f64::from(cpus?)))
+        };
+        let mut tasks: BTreeMap<_, Vec<&Record>> = BTreeMap::new();
+        for check in checks {
+            let setting = (&check.task, check.weight, check.min_weight, &check.uses);
+            tasks.entry(setting).or_default().push(check);
+        }
+        Section {
+            mode,
+            capacity,
+            checks: checks.len(),
+            from_ms: checks.iter().map(|check| check.queued_at).min(),
+            to_ms: checks.iter().map(Record::ended_at).max(),
+            demand: Stacking::of(demand, capacity.into()),
+            in_use: Stacking::of(in_use, capacity.into()),
+            load_average: Spread::of(checks.iter().filter_map(|check| check.load)),
+            cpus,
+            bad: Bad {
+                measured: bad().count(),
+                saturated: bad().filter(|&busy| busy >= SATURATED).count(),
             },
-            if row.uses.is_empty() {
-                "-".to_owned()
-            } else {
-                row.uses
-                    .iter()
-                    .map(|(name, amount)| format!("{name}={amount}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            },
-            row.cores_median
-                .map_or("-".to_owned(), |c| format!("{c:.1}")),
-            row.cores_p90.map_or("-".to_owned(), |c| {
-                format!("{c:.1}{}", if row.over_weight { "!" } else { "" })
+            tasks: tasks.values().map(|checks| Row::of(checks)).collect(),
+        }
+    }
+
+    fn lines(&self) -> String {
+        let time = |at: Option<u64>| at.map_or_else(String::new, format_time);
+        let mode = match self.mode {
+            Mode::MeasureOnly => "measure-only",
+            Mode::Admission => "admission",
+        };
+        let mut out = format!(
+            "== {mode} (capacity {}): {}, {} to {}\n",
+            self.capacity,
+            count(self.checks, "check"),
+            time(self.from_ms),
+            time(self.to_ms)
+        );
+        let share = |stacking: &Stacking| {
+            format!(
+                "above capacity {:.0}% of the time checks ran, peak {}",
+                100.0 * stacking.over_capacity,
+                stacking.peak
+            )
+        };
+        if self.demand.peak > 0 {
+            out += &match self.mode {
+                Mode::MeasureOnly => format!("weight in use: {}\n", share(&self.in_use)),
+                Mode::Admission => format!(
+                    "demand: {} (held back by loadmaster; in use peaked at {})\n",
+                    share(&self.demand),
+                    self.in_use.peak
+                ),
+            };
+        }
+        if let (Some(median), Some(p90)) = (self.load_average.median, self.load_average.p90) {
+            let cpus = self.cpus.map_or(String::new(), |n| format!(" ({n} CPUs)"));
+            out +=
+                &format!("load average when tasks ended: median {median:.1}, p90 {p90:.1}{cpus}\n");
+        }
+        if self.bad.measured > 0 {
+            out += &format!(
+                "failed or killed with the CPUs {:.0}% busy or more while they ran: {} of {}\n",
+                SATURATED * 100.0,
+                self.bad.saturated,
+                self.bad.measured
+            );
+        }
+        let header = [
+            "TASK",
+            "WEIGHT",
+            "USES",
+            "CORES MED",
+            "CORES P90",
+            "OVER",
+            "CHECKS",
+            "PASSED",
+            "FAILED",
+            "KILLED",
+            "LEFT LINE",
+            "NOT RUN",
+            "RUN MED",
+            "RUN P90",
+            "WAIT MED",
+            "WAIT P90",
+            "WAIT MAX",
+        ];
+        let mut rows = vec![header.map(str::to_owned).to_vec()];
+        rows.extend(self.tasks.iter().map(Row::cells));
+        out + "\n" + &table(&rows)
+    }
+}
+
+impl Row {
+    fn of(checks: &[&Record]) -> Row {
+        let setting = checks[0];
+        let how_many = |result| checks.iter().filter(|c| c.result() == result).count();
+        let passed = || checks.iter().filter(|c| c.result() == CheckResult::Passed);
+        let cores = Spread::of(passed().filter_map(|check| check.cores_busy()));
+        let over = |busy: f64, cores: u32| busy > OVER * f64::from(cores);
+        Row {
+            task: setting.task.clone(),
+            weight: setting.weight,
+            min_weight: setting.min_weight,
+            uses: setting.uses.clone(),
+            checks: checks.len(),
+            passed: how_many(CheckResult::Passed),
+            failed: how_many(CheckResult::Failed),
+            killed: how_many(CheckResult::Killed),
+            left_line: how_many(CheckResult::LeftLine),
+            not_run: how_many(CheckResult::NotRun),
+            over_weight: cores.p90.is_some_and(|busy| over(busy, setting.weight)),
+            over_grant: cores.max.map(|_| {
+                let over = |check: &Record| over(check.cores_busy().unwrap_or(0.0), check.cores());
+                passed().filter(|check| over(check)).count()
             }),
-            row.over_grant.map_or("-".to_owned(), |n| n.to_string()),
-            row.checks.to_string(),
-            row.passed.to_string(),
-            row.failed.to_string(),
-            row.killed.to_string(),
-            row.left_line.to_string(),
-            row.not_run.to_string(),
-            ms(row.run_median_ms),
-            ms(row.run_p90_ms),
-            ms(row.wait_median_ms),
-            ms(row.wait_p90_ms),
-            ms(row.wait_max_ms),
-        ]);
+            cores,
+            run_ms: Spread::of(passed().filter_map(|check| check.run_ms)),
+            wait_ms: Spread::of(checks.iter().map(|check| check.wait_ms)),
+        }
     }
-    let widths: Vec<usize> = (0..header.len())
-        .map(|col| {
-            rows.iter()
-                .map(|r| r[col].chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let mut out = String::new();
-    for row in &rows {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(&widths)
-            .enumerate()
-            .map(|(col, (cell, width))| {
-                if col == 0 {
-                    format!("{cell:<width$}")
-                } else {
-                    format!("{cell:>width$}")
-                }
-            })
-            .collect();
-        out += &cells.join("  ");
-        out += "\n";
+
+    fn cells(&self) -> Vec<String> {
+        let or_dash = |cell: Option<String>| cell.unwrap_or_else(|| "-".to_owned());
+        let cores = |cores: Option<f64>| or_dash(cores.map(|cores| format!("{cores:.1}")));
+        let time = |ms: Option<u64>| or_dash(ms.map(format_ms));
+        let mut weight = self.weight.to_string();
+        if let Some(least) = self.min_weight {
+            weight += &format!(" (from {least})");
+        }
+        let flag = if self.over_weight { "!" } else { "" };
+        vec![
+            self.task.clone(),
+            weight,
+            format_uses(&self.uses),
+            cores(self.cores.median),
+            cores(self.cores.p90) + flag,
+            or_dash(self.over_grant.map(|n| n.to_string())),
+            self.checks.to_string(),
+            self.passed.to_string(),
+            self.failed.to_string(),
+            self.killed.to_string(),
+            self.left_line.to_string(),
+            self.not_run.to_string(),
+            time(self.run_ms.median),
+            time(self.run_ms.p90),
+            time(self.wait_ms.median),
+            time(self.wait_ms.p90),
+            time(self.wait_ms.max),
+        ]
     }
-    (out, flags)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::Outcome;
 
-    fn render(records: &[Record], options: &Options) -> String {
-        super::render(records.to_vec(), options)
-    }
-
-    fn record(job: i64, outcome: Outcome, queued_at: u64, wait_ms: u64) -> Record {
+    /// A check that ran at once, for 10 s, and passed.
+    fn passed(queued_at: u64) -> Record {
         Record {
-            job,
             task: "test".to_owned(),
             weight: 4,
             capacity: 8,
-            dir: "/src/app-wt1".to_owned(),
-            outcome,
             queued_at,
-            wait_ms,
+            run_ms: Some(10_000),
+            ok: Some(true),
             ..Record::default()
         }
     }
 
-    fn exited(job: i64, queued_at: u64, wait_ms: u64, run_ms: u64, code: i32) -> Record {
+    fn failed(machine_busy: Option<f64>) -> Record {
         Record {
-            run_ms: Some(run_ms),
-            exit_code: Some(code),
-            ok: Some(code == 0),
-            ..record(job, Outcome::Exited, queued_at, wait_ms)
+            ok: Some(false),
+            machine_busy,
+            ..passed(0)
         }
     }
 
-    fn options<'a>() -> Options<'a> {
-        Options {
-            source: Path::new("/state/history.jsonl"),
-            since: None,
-            until: None,
+    fn report(checks: Vec<Record>) -> Report {
+        let args = Args {
+            period: Period::default(),
             dir: None,
             args: None,
-            unreadable: 0,
-            cpus: None,
-        }
-    }
-
-    #[test]
-    fn canceled_checks_are_left_out() {
-        let text = render(
-            &[
-                exited(1, 0, 0, 10, 143),
-                record(1, Outcome::Canceled, 0, 0),
-                exited(2, 0, 0, 10, 0),
-            ],
-            &options(),
-        );
-        assert!(
-            text.contains("left out 1 check(s) stopped with `loadmaster cancel`\n"),
-            "{text}"
-        );
-        assert!(text.contains(": 1 check(s), "), "{text}");
-    }
-
-    #[test]
-    fn failures_on_a_saturated_machine_are_counted() {
-        let busy = |entry: Record, busy| Record {
-            machine_busy: Some(busy),
-            ..entry
+            json: false,
         };
-        let entries = [
-            busy(exited(1, 0, 0, 10, 1), 13.5),
-            busy(exited(2, 0, 0, 10, 1), 5.0),
-            Record {
-                signal: Some(15),
-                ok: None,
-                ..busy(exited(3, 0, 0, 10, 143), 14.0)
-            },
-            // Passed: not counted, however busy.
-            busy(exited(4, 0, 0, 10, 0), 14.0),
-            // Not measured: not counted.
-            exited(5, 0, 0, 10, 1),
-        ];
-        let text = render(
-            &entries,
-            &Options {
-                cpus: Some(14),
-                ..options()
-            },
-        );
-        assert!(
-            text.contains(
-                "failed or killed with the CPUs 95% busy or more while they ran: 2 of 3\n"
-            ),
-            "{text}"
-        );
-        let unknown = render(&entries, &options());
-        assert!(!unknown.contains("failed or killed with"), "{unknown}");
+        Report::of(checks, args, Some(14))
     }
 
     #[test]
-    fn rows_are_split_by_weight_and_resources() {
-        // During a switch-over, old branches run the same task with another
-        // weight or without the resource; each setting gets its own row.
-        let with = |job, weight, uses: &[(&str, u32)]| Record {
+    fn a_spread_is_by_nearest_rank() {
+        let spread = Spread::of([5, 1, 4, 2, 3]);
+        assert_eq!(
+            [spread.median, spread.p90, spread.max],
+            [Some(3), Some(5), Some(5)]
+        );
+        assert_eq!(Spread::<u64>::of([]).max, None);
+    }
+
+    #[test]
+    fn demand_is_what_would_have_run_without_a_line() {
+        // Three checks of 4 asked for at once, with a capacity of 8: one waited.
+        // And one that started with 2 of its 8 cores.
+        let waited = Record {
+            wait_ms: 10_000,
+            ..passed(0)
+        };
+        let granted = Record {
+            weight: 8,
+            granted: Some(2),
+            ..passed(100_000)
+        };
+        let report = report(vec![passed(0), passed(0), waited, granted]);
+        let section = &report.sections[0];
+        assert_eq!((section.demand.peak, section.in_use.peak), (12, 8));
+        assert_eq!(section.demand.over_capacity, 0.5);
+        assert_eq!(section.in_use.over_capacity, 0.0);
+    }
+
+    #[test]
+    fn checks_are_apart_by_the_machines_setting_and_the_tasks() {
+        let with = |weight, uses: &[&str]| Record {
             weight,
-            uses: uses.iter().map(|&(n, a)| (n.to_owned(), a)).collect(),
-            ..exited(job, 0, 0, 10, 0)
+            uses: uses.iter().map(|&name| (name.to_owned(), 1)).collect(),
+            ..passed(0)
         };
-        let text = render(
-            &[
-                with(1, 8, &[("db", 1)]),
-                with(2, 8, &[]),
-                with(3, 8, &[("db", 1)]),
-                with(4, 12, &[]),
-            ],
-            &options(),
-        );
-        let rows: Vec<Vec<&str>> = text
-            .lines()
-            .filter(|l| l.starts_with("test "))
-            .map(|l| l.split_whitespace().take(5).collect())
-            .collect();
-        // TASK WEIGHT USES CORES-MED CORES-P90 OVER ... CHECKS is the 7th
-        // cell.
-        assert_eq!(
-            rows.iter().map(|r| r[..3].to_vec()).collect::<Vec<_>>(),
-            [
-                vec!["test", "8", "-"],
-                vec!["test", "8", "db=1"],
-                vec!["test", "12", "-"]
-            ],
-            "{text}"
-        );
-        let checks: Vec<&str> = text
-            .lines()
-            .filter(|l| l.starts_with("test "))
-            .map(|l| l.split_whitespace().nth(6).unwrap())
-            .collect();
-        assert_eq!(checks, ["1", "2", "1"], "{text}");
-    }
-
-    #[test]
-    fn overlap_compares_demand_with_what_ran() {
-        // Three weight-4 checks asked at once with capacity 8: one waited.
-        let checks = history::checks(vec![
-            exited(1, 0, 0, 1_000, 0),
-            exited(2, 0, 0, 1_000, 0),
-            exited(3, 0, 1_000, 1_000, 0),
-        ]);
-        let o = overlap(&checks, 8);
-        assert_eq!(
-            o.demand,
-            Stacking {
-                busy_ms: 1_000,
-                over_ms: 1_000,
-                peak: 12
-            }
-        );
-        assert_eq!(
-            o.in_use,
-            Stacking {
-                busy_ms: 2_000,
-                over_ms: 0,
-                peak: 8
-            }
-        );
-    }
-
-    #[test]
-    fn what_is_in_use_is_what_each_started_with() {
-        // Started with 2 of its 8 cores, beside a check of 6: 8 held, though
-        // 14 were asked for.
-        let checks = history::checks(vec![
-            Record {
-                weight: 8,
-                granted: Some(2),
-                ..exited(1, 0, 0, 1_000, 0)
-            },
-            Record {
-                weight: 6,
-                ..exited(2, 0, 0, 1_000, 0)
-            },
-        ]);
-        let o = overlap(&checks, 8);
-        assert_eq!((o.demand.peak, o.in_use.peak, o.in_use.over_ms), (14, 8, 0));
-    }
-
-    #[test]
-    fn measure_only_reports_what_really_ran_at_once() {
-        // Got in line apart, but started together.
-        let checks = [
-            Record {
-                measure_only: true,
-                ..exited(1, 0, 200, 80, 0)
-            },
-            Record {
-                measure_only: true,
-                ..exited(2, 100, 100, 80, 0)
-            },
-        ];
-        let text = render(&checks, &options());
-        assert!(
-            text.contains("weight in use: above capacity 0% of the time checks ran, peak 8"),
-            "{text}"
-        );
-        let o = overlap(&checks, 4);
-        assert_eq!(o.in_use.over_ms, 80);
-        assert_eq!(o.demand.peak, 4);
-    }
-
-    #[test]
-    fn percentiles_use_nearest_rank() {
-        let values = [5, 1, 4, 2, 3];
-        assert_eq!(percentile(&values, 0.5), Some(3));
-        assert_eq!(percentile(&values, 0.9), Some(5));
-        assert_eq!(percentile::<u64>(&[], 0.5), None);
-    }
-
-    #[test]
-    fn render_separates_measure_only_from_admission() {
-        let baseline = Record {
+        let measured = Record {
             measure_only: true,
-            load: Some(20.0),
-            ..exited(1, 0, 0, 30_000, 1)
+            ..passed(0)
         };
-        let admitted = Record {
-            cpu_ms: Some(38_000),
-            ..exited(2, 100_000, 5_000, 10_000, 0)
-        };
-        let text = render(
-            &[baseline, admitted],
-            &Options {
-                unreadable: 2,
-                cpus: Some(14),
-                ..options()
-            },
-        );
-        let measure = text
-            .find("== measure-only (capacity 8): 1 check(s)")
-            .unwrap();
-        let admission = text.find("== admission (capacity 8): 1 check(s)").unwrap();
-        assert!(measure < admission, "{text}");
-        assert!(
-            text.contains("skipped 2 line(s) that are not records of this version's format"),
-            "{text}"
-        );
-        assert!(text.contains("median 20.0, p90 20.0 (14 CPUs)"), "{text}");
-        assert!(text.contains("demand: above capacity 0%"), "{text}");
-        let row = text
-            .lines()
-            .filter(|l| l.starts_with("test "))
-            .nth(1)
-            .unwrap();
-        let cells: Vec<&str> = row.split_whitespace().collect();
-        // TASK WEIGHT USES CORES-MED CORES-P90 OVER CHECKS PASSED FAILED
-        // KILLED LEFT-LINE NOT-RUN RUN-MED RUN-P90 WAIT-MED WAIT-P90 WAIT-MAX
-        assert_eq!(
-            cells,
-            [
-                "test", "4", "-", "3.8", "3.8", "0", "1", "1", "0", "0", "0", "0", "10s", "10s",
-                "5.0s", "5.0s", "5.0s"
-            ]
-        );
-    }
-
-    #[test]
-    fn runs_that_use_more_cores_than_the_weight_are_flagged() {
-        let run = |job, cpu_ms| Record {
-            cpu_ms: Some(cpu_ms),
-            ..exited(job, 0, 0, 10_000, 0)
-        };
-        let cells = |entries: &[Record]| -> Vec<String> {
-            let text = render(entries, &options());
-            let row = text.lines().find(|l| l.starts_with("test ")).unwrap();
-            row.split_whitespace().map(String::from).collect()
-        };
-        // Weight 4; most runs keep about 4 cores busy, one in ten keeps 6.
-        let mut entries: Vec<Record> = (1..=9).map(|job| run(job, 40_000)).collect();
-        entries.push(run(10, 60_000));
-        assert_eq!(cells(&entries)[3..5], ["4.0", "4.0"]);
-        entries.push(run(11, 60_000));
-        let flagged = cells(&entries);
-        assert_eq!(flagged[3..5], ["4.0", "6.0!"]);
-        let text = render(&entries, &options());
-        assert!(
-            text.contains(
-                "!: at least a tenth of the runs kept more than 1.2 times their weight in cores busy"
-            ),
-            "{text}"
-        );
-        // Within a fifth of the weight: no flag.
-        let close: Vec<Record> = (1..=10).map(|job| run(job, 46_000)).collect();
-        assert_eq!(cells(&close)[4], "4.6");
-        assert!(!render(&close, &options()).contains("!:"));
-    }
-
-    #[test]
-    fn runs_that_use_more_cores_than_they_got_are_counted() {
-        // Weight 4: one run got 4 cores and used 4, two got 2 while CPU was
-        // busy outside the queue and used 4 all the same; one used 6 of 4.
-        let run = |job, cpu_ms, granted| Record {
-            cpu_ms: Some(cpu_ms),
-            granted,
-            ..exited(job, 0, 0, 10_000, 0)
-        };
-        let entries = [
-            run(1, 40_000, None),
-            run(2, 40_000, Some(2)),
-            run(3, 40_000, Some(2)),
-            run(4, 60_000, None),
+        let checks = vec![
+            with(8, &["db"]),
+            with(8, &[]),
+            with(8, &["db"]),
+            with(6, &[]),
+            measured,
         ];
-        let text = render(&entries, &options());
-        let row = text.lines().find(|l| l.starts_with("test ")).unwrap();
-        assert_eq!(row.split_whitespace().nth(5), Some("3"), "{text}");
-        assert!(
-            text.contains("OVER: passed checks that kept more than 1.2 times the cores they got"),
-            "{text}"
-        );
-        let fine = render(&entries[..1], &options());
-        assert!(!fine.contains("OVER:"), "{fine}");
+        let report = report(checks);
+        let modes = report.sections.iter().map(|section| section.mode);
+        assert!(modes.eq([Mode::MeasureOnly, Mode::Admission]));
+        let rows = report.sections[1].tasks.iter();
+        let rows: Vec<_> = rows
+            .map(|row| (row.weight, row.uses.len(), row.checks))
+            .collect();
+        assert_eq!(rows, [(6, 0, 1), (8, 0, 1), (8, 1, 2)]);
     }
 
     #[test]
-    fn waits_of_checks_that_never_started_count() {
-        let text = render(
-            &[
-                exited(1, 0, 0, 10, 0),
-                record(2, Outcome::Interrupted, 0, 60_000),
-            ],
-            &options(),
-        );
-        let row = text.lines().find(|l| l.starts_with("test ")).unwrap();
-        assert!(row.ends_with("1m00s"), "{row}");
+    fn checks_that_used_more_than_they_asked_for_or_got_are_flagged() {
+        let used = |cores: u64, granted| Record {
+            cpu_ms: Some(cores * 10_000),
+            granted,
+            ..passed(0)
+        };
+        // One in ten above its weight of 4 is not enough, two in eleven are.
+        let mut checks = vec![used(4, None); 9];
+        checks.push(used(6, None));
+        let flags = |checks: &[Record]| {
+            let row = &report(checks.to_vec()).sections[0].tasks[0];
+            (row.over_weight, row.over_grant)
+        };
+        assert_eq!(flags(&checks), (false, Some(1)));
+        checks.push(used(6, None));
+        assert_eq!(flags(&checks), (true, Some(2)));
+        assert_eq!(flags(&[used(4, Some(2)), used(4, None)]), (false, Some(1)));
+        assert_eq!(flags(&[passed(0)]), (false, None));
     }
 
     #[test]
-    fn filters_by_time_and_directory() {
-        let other = Record {
-            dir: "/src/other".to_owned(),
-            ..exited(2, 9_000, 0, 10, 0)
+    fn failures_on_a_saturated_machine_are_told_apart() {
+        let passed = Record {
+            machine_busy: Some(14.0),
+            ..passed(0)
         };
-        let entries = [exited(1, 1_000, 0, 10, 0), other];
-        let since = |since| Options {
-            since: Some(since),
-            ..options()
+        let checks = vec![failed(Some(13.5)), failed(Some(5.0)), failed(None), passed];
+        let bad = &report(checks).sections[0].bad;
+        assert_eq!((bad.saturated, bad.measured), (1, 2));
+    }
+
+    #[test]
+    fn checks_can_be_chosen() {
+        let ours = Record {
+            dir: "/src/app-wt1".to_owned(),
+            args: vec!["--workers=4".to_owned()],
+            ..passed(5_000)
         };
-        assert!(render(&entries, &since(5_000)).contains("1 check(s)"));
-        assert!(render(&entries, &since(10_000)).contains("no checks in this period"));
-        let until = Options {
-            until: Some(5_000),
-            ..options()
+        let canceled = Record {
+            outcome: history::Outcome::Canceled,
+            ..ours.clone()
         };
-        let text = render(&entries, &until);
-        assert!(text.contains("1 check(s)"), "{text}");
-        assert!(
-            text.contains("only checks that got in line before "),
-            "{text}"
-        );
-        assert!(render(&[], &options()).contains("no checks recorded yet"));
-        let text = render(
-            &entries,
-            &Options {
-                dir: Some("app-wt"),
-                ..options()
-            },
-        );
-        assert!(text.contains("directories containing `app-wt`"), "{text}");
-        assert!(text.contains("1 check(s)"), "{text}");
-        let tried = Record {
-            args: vec!["--maxWorkers=4".to_owned()],
-            ..exited(3, 9_000, 0, 10, 0)
+        let chosen = |since, until, dir: Option<&str>, text: Option<&str>| {
+            let args = Args {
+                period: Period { since, until },
+                dir: dir.map(str::to_owned),
+                args: text.map(str::to_owned),
+                json: false,
+            };
+            let report = Report::of(vec![ours.clone(), canceled.clone()], args, None);
+            let checks: usize = report.sections.iter().map(|section| section.checks).sum();
+            assert_eq!(checks, report.canceled);
+            checks == 1
         };
-        let entries = [exited(1, 1_000, 0, 10, 0), tried];
-        let args = |text| Options {
-            args: Some(text),
-            ..options()
-        };
-        let text = render(&entries, &args("maxWorkers"));
-        assert!(
-            text.contains("an argument containing `maxWorkers`"),
-            "{text}"
-        );
-        assert!(text.contains("1 check(s)"), "{text}");
-        let text = render(&entries, &args("--watch"));
-        assert!(text.contains("no checks with such arguments"), "{text}");
+        assert!(chosen(
+            Some(5_000),
+            Some(5_001),
+            Some("app"),
+            Some("workers")
+        ));
+        assert!(!chosen(Some(5_001), None, None, None));
+        assert!(!chosen(None, Some(5_000), None, None));
+        assert!(!chosen(None, None, Some("other"), None));
+        assert!(!chosen(None, None, None, Some("watch")));
     }
 }
