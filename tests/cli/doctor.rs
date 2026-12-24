@@ -71,8 +71,6 @@ fn what_does_not_work_is_a_problem() {
     for check in [".loadmaster.toml", "machine config", "queue"] {
         assert_eq!(machine.levels(check, 1), ["problem"], "{check}");
     }
-    fs::write(&queue, "no database").unwrap();
-    assert_eq!(machine.levels("queue", 1), ["problem"]);
     // Root may write anywhere.
     if !is_root() {
         let locked = machine.sandbox.path("locked");
@@ -88,6 +86,21 @@ fn what_does_not_work_is_a_problem() {
     }
     let found = Process::start(nowhere).exits(1).stdout;
     assert!(found.contains("problem: queue: cannot find "), "{found}");
+}
+
+#[test]
+fn a_queue_that_sqlite_cannot_use_is_no_more_than_unknown() {
+    let machine = Machine::new();
+    assert_eq!(machine.levels("queue", 0), ["ok"]);
+    let queue = machine.sandbox.path("state/queue-v4.db");
+    // Root may write to any file.
+    if !is_root() {
+        fs::set_permissions(&queue, Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(machine.levels("queue", 0), ["unknown"]);
+        fs::remove_file(&queue).unwrap();
+    }
+    fs::write(&queue, "no database").unwrap();
+    assert_eq!(machine.levels("queue", 0), ["unknown"]);
 }
 
 #[test]

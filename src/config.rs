@@ -304,8 +304,10 @@ fn parse<T: DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
 }
 
 fn version(text: &str) -> Result<Vec<u64>> {
-    let parts: Result<_, _> = text.split('.').map(str::parse).collect();
-    parts.with_context(|| format!("`{text}` is not a version such as 0.5.0"))
+    let parts: Option<Vec<_>> = text.split('.').map(|part| part.parse().ok()).collect();
+    parts
+        .filter(|parts| parts.len() <= 3)
+        .with_context(|| format!("`{text}` is not a version such as 0.5.0"))
 }
 
 /// The OS resolves it, so a checkout has one path, however it was entered.
@@ -491,6 +493,7 @@ mod tests {
             ("99", "needs loadmaster 99 or newer"),
             ("0.999.0", "needs loadmaster 0.999.0 or newer"),
             ("latest", "`latest` is not a version"),
+            ("0.1.0.0", "`0.1.0.0` is not a version"),
         ] {
             let text = format!("min_version = \"{needed}\"\nnot_known_yet = 1");
             for error in [repo(&text).unwrap_err(), machine(&text).unwrap_err()] {

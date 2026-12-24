@@ -53,8 +53,9 @@ fn a_config_is_shown_as_it_counts_here_without_making_a_queue() {
 /// A job of a scenario on a machine of 8 cores, waiting, with `changes`.
 fn job(id: u32, weight: u32, changes: Value) -> Value {
     let mut job = json!({
-        "id": id, "state": "waiting", "task": "t", "weight": weight, "cores": null, "uses": {},
-        "checkout": "/repo", "capacity": 8, "adapts_to_outside_cpu": true, "measure_only": false,
+        "id": id, "state": "waiting", "task": "t", "weight": weight, "min_weight": weight,
+        "cores": null, "uses": {}, "checkout": "/repo", "capacity": 8,
+        "adapts_to_outside_cpu": true, "measure_only": false,
     });
     let fields = job.as_object_mut().unwrap();
     fields.extend(changes.as_object().unwrap().clone());
@@ -100,7 +101,7 @@ fn a_status_can_be_judged_again_later() {
 
 #[test]
 fn a_scenario_gives_the_cpu_busy_outside_the_queue_and_kinds_of_jobs() {
-    let adapts = [job(7, 4, json!({"min_weight": 1}))];
+    let adapts = [job(7, 4, json!({"min_weight": null}))];
     let starts = |cores: &str| [format!("#7 `t` starts now with {cores}")];
     assert_eq!(judged(&scenario(&Value::Null, &adapts)), starts("4 cores"));
     // The capacity leaves 6 of 14 cores free, and 6 more are busy.

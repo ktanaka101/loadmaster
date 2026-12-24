@@ -63,7 +63,7 @@ fn holder<'a>(jobs: &'a [Job], held: &str, here: &Path) -> Result<&'a Job, Strin
     if held.is_empty() {
         return Err(format!("{HELD_ENV} is not set"));
     }
-    let is_named = |job: &&Job| job.state == JobState::Running && job.id.to_string() == held.trim();
+    let is_named = |job: &&Job| job.state == JobState::Running && held.trim().parse() == Ok(job.id);
     let Some(job) = jobs.iter().find(is_named) else {
         return Err(format!("{HELD_ENV}={held} does not refer to a running job"));
     };

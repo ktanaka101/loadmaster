@@ -1,6 +1,6 @@
 //! `loadmaster cancel` and `loadmaster clean`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,13 +69,13 @@ pub fn run(args: Args) -> Result<i32> {
     } else {
         args.ids
     };
-    ids.sort_unstable();
-    ids.dedup();
+    let mut named = BTreeSet::new();
+    ids.retain(|id| named.insert(*id));
     let own = env::var(HELD_ENV).unwrap_or_default();
     let mut out = String::new();
     let mut stopping: BTreeMap<JobId, String> = BTreeMap::new();
     for id in ids {
-        if id.to_string() == own.trim() {
+        if own.trim().parse() == Ok(id) {
             say!("not canceling job #{id}: this command runs in it");
             continue;
         }

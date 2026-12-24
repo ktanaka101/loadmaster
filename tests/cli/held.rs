@@ -86,7 +86,7 @@ fn only_a_running_job_of_the_checkout_counts() {
     let said = inside(&sandbox, "", "held").exits(1).stderr;
     assert!(said.contains("LOADMASTER_HELD is not set"), "{said}");
 
-    inside(&sandbox, "2", "held").exits(0);
+    inside(&sandbox, " 02", "held").exits(0);
     inside(&sandbox, "2", "run next").exits(0);
     assert!(sandbox.repo.join("ran").exists());
     sandbox.release("hold");

@@ -102,7 +102,13 @@ pub fn run(args: Args) -> Result<i32> {
         let jobs = count(queue.snapshot()?.jobs.len(), "job");
         Ok(format!("{jobs} in {}", tilde(&dir)))
     });
-    findings.push(Finding::of("queue", queue));
+    findings.push(match queue {
+        // It may only be locked, say.
+        Err(e) if e.is::<rusqlite::Error>() => {
+            Finding::new(Level::Unknown, "queue", format!("{e:#}"))
+        }
+        queue => Finding::of("queue", queue),
+    });
     if let Ok(state_dir) = config::state_dir() {
         if let Some(settings) = claude_code_settings() {
             findings.extend(claude_code(&settings, &state_dir, max_wait));

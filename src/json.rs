@@ -226,7 +226,13 @@ impl TryFrom<JudgedJob> for Job {
         if state == JobState::Running && job.cores.is_none() {
             bail!("job #{} is {} without `cores`", job.id, job.state);
         }
-        let min_weight = job.min_weight.unwrap_or(job.weight);
+        // 0.14 wrote none: it let every job that adapts start with one core.
+        let any = if job.adapts_to_outside_cpu {
+            1
+        } else {
+            job.weight
+        };
+        let min_weight = job.min_weight.unwrap_or(any);
         ensure!(
             (1..=job.weight).contains(&min_weight),
             "job #{} has min_weight {min_weight}, which is not from 1 to its weight {}",

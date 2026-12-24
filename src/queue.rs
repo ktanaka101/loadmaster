@@ -258,11 +258,10 @@ pub struct Queue {
 
 pub fn open() -> Result<(PathBuf, Queue)> {
     let dir = config::state_dir()?;
-    let queue = Queue::open(&dir).or_else(|e| {
-        // SQLite's errors do not say that the directory is not writable.
-        try_writing(&dir)?;
-        Err(e.context(format!("cannot open the queue in {}", dir.display())))
-    })?;
+    // First, since SQLite's errors do not say that the directory is not writable.
+    try_writing(&dir)?;
+    let queue =
+        Queue::open(&dir).with_context(|| format!("cannot open the queue in {}", dir.display()))?;
     Ok((dir, queue))
 }
 
@@ -296,9 +295,11 @@ impl Queue {
         let path = state_dir.join(QUEUE_DB_FILE);
         let conn = Connection::open(&path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // SQLite falls back to this without saying so.
+        // SQLite falls back to this, and says so only once something is written.
         if conn.is_readonly(rusqlite::MAIN_DB)? {
-            bail!("this process may only read {}", path.display());
+            let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY);
+            let why = format!("this process may only read {}", path.display());
+            bail!(rusqlite::Error::SqliteFailure(code, Some(why)));
         }
         enable_wal(&conn)?;
         // A queue lost with the power names only processes that are gone.
