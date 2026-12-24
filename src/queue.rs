@@ -87,8 +87,7 @@ const CPU_SMOOTH: Duration = Duration::from_secs(10);
 //
 // `PRAGMA user_version` is the layout: 1 is the one above (0.12 and 0.13),
 // 2 adds what [`LAYOUT_2`] does. A database of layout 1 is brought up to 2 in
-// place; the queue file itself never changes (see `docs/DECISIONS.md`, "The
-// queue file").
+// place; the queue file itself never changes.
 const SCHEMA: &str = "
 CREATE TABLE jobs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,8 +197,7 @@ PRAGMA user_version = 3;
 const LAYOUT: i64 = 3;
 
 /// The admission protocol every writer of this queue keeps: what a job may
-/// start with and what it must fit beside (see `docs/DECISIONS.md`, "The
-/// queue file"). 1 is that of 0.12 to 0.14; 2, from 0.15 on, lets a job start
+/// start with and what it must fit beside. 1 is that of 0.12 to 0.14; 2, from 0.15 on, lets a job start
 /// with fewer cores than its weight wherever that fits, which protocol 1
 /// does not protect. Every write transaction checks it first: a queue a later
 /// loadmaster moved to another protocol is an error, never another file.

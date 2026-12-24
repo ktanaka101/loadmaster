@@ -1,6 +1,6 @@
 //! The jobs in the queues of other layouts: those of loadmaster 0.11 and
 //! before, beside this one's in the state directory (0.12 and later keep
-//! `queue-v4.db`; see `docs/DECISIONS.md`, "The queue file"). This queue
+//! `queue-v4.db`). This queue
 //! does not count them, so a machine runs beyond its capacity while both are
 //! in use; a loadmaster only tells of them. It reads nothing but the columns
 //! every layout keeps (see [`SCHEMA`](super::SCHEMA)).

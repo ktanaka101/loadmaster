@@ -1,4 +1,4 @@
-//! The admission rule (see `docs/DECISIONS.md`, "Admission"). A job decides
+//! The admission rule. A job decides
 //! from the jobs ahead of it alone, so no job is delayed by the jobs behind
 //! it; what the rule protects is the limits. A job ahead decides its own
 //! start without the jobs behind it, so a job may start now, with some

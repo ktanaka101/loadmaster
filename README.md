@@ -1376,8 +1376,7 @@ cargo test
 Besides unit tests, this runs integration tests that start real `loadmaster`
 processes: many jobs at once, a big job among a stream of small ones, `kill -9`
 of waiting and running jobs, nested runs, resources, `loadmaster held`,
-`cancel` and `check`, exit codes and config errors. Design decisions and their reasons are in
-[docs/DECISIONS.md](docs/DECISIONS.md).
+`cancel` and `check`, exit codes and config errors.
 
 A soak test simulates five agents calling `loadmaster run` the way Claude
 Code's Bash tool does (timeouts that SIGTERM and then SIGKILL the process
