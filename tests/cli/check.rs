@@ -2,6 +2,7 @@
 //! `--scenario` what the admission rule makes of a queue.
 
 use std::fs;
+use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
@@ -19,9 +20,16 @@ fn a_config_is_shown_as_it_counts_here_without_making_a_queue() {
         tasks.lint = { weight = 1, cmd = ['true'] }
         ",
     );
-    sandbox.configure_machine("capacity = 4\nresources.db = 3\n");
     fs::remove_dir(sandbox.path("state")).unwrap();
-    let out = sandbox.run("check").stdout;
+    // Which can be read only once, as what a shell makes of `<(...)`.
+    let (machine, mut config) = io::pipe().unwrap();
+    config
+        .write_all(b"capacity = 4\nresources.db = 3\n")
+        .unwrap();
+    drop(config);
+    let mut check = sandbox.loadmaster("check");
+    check.env("LOADMASTER_CONFIG", "/dev/stdin").stdin(machine);
+    let out = Process::start(check).exits(0).stdout;
     let row = |name: &str| {
         let row = out.lines().find(|line| line.starts_with(name)).unwrap();
         let cells = row.split("  ").map(str::trim);

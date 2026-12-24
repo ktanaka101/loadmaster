@@ -171,18 +171,17 @@ pub fn spawn(
     let spawned = command.spawn();
     // Else the gatekeeper waits for ever for a child that was never forked.
     drop(pid_write);
-    match (gatekeeper.join().ok().flatten(), spawned) {
-        (Some(Err(e)), _) => Err(SpawnError::Record(e)),
-        (_, Err(e)) => Err(SpawnError::Spawn(e)),
-        (None, Ok(_)) => unreachable!("only the gatekeeper lets a child pass"),
-        (Some(Ok(group)), Ok(child)) => Ok(Task {
-            child,
-            group,
-            stop_signal,
-            stop_sent: false,
-            descendants: Descendants::default(),
-        }),
-    }
+    let recorded = gatekeeper.join().ok().flatten().transpose();
+    let recorded = recorded.map_err(SpawnError::Record)?;
+    let child = spawned.map_err(SpawnError::Spawn)?;
+    Ok(Task {
+        // One that was killed before it told its PID is a task that was killed.
+        group: recorded.unwrap_or_else(|| ProcessGroup::led_by(child.id())),
+        child,
+        stop_signal,
+        stop_sent: false,
+        descendants: Descendants::default(),
+    })
 }
 
 /// In the child, before exec: tells its PID, and waits until it is let go.
@@ -214,6 +213,7 @@ fn wait_at_gate(pid_write: RawFd, gate_read: RawFd, gate_write: RawFd) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
 
     /// One test: a child forked meanwhile by another `spawn` would hold this one's
@@ -247,5 +247,18 @@ mod tests {
         assert_eq!(task.group.pgid, task.child.id());
         assert!(task.child.wait().unwrap().success());
         assert!(marker.exists());
+
+        let mut killed = Command::new("true");
+        // SAFETY: raise is async-signal-safe.
+        unsafe {
+            killed.pre_exec(|| {
+                libc::raise(libc::SIGKILL);
+                Ok(())
+            })
+        };
+        let Ok(mut task) = spawn(&mut killed, libc::SIGTERM, |_| Ok(())) else {
+            panic!("it does not start");
+        };
+        assert_eq!(task.child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }

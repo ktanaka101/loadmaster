@@ -78,7 +78,7 @@ impl Run<'_> {
             return Ok(None);
         }
         let mut line = Line::default();
-        while self.since.elapsed() < LONGEST {
+        loop {
             let jobs = self.queue.snapshot()?.jobs;
             let Some(outside) = self.queue.outside(&jobs)? else {
                 return Ok(None);
@@ -104,6 +104,10 @@ impl Run<'_> {
                 );
                 return Ok(Some(EXIT_GAVE_UP));
             }
+            // After `--max-wait`, which may be just as long.
+            if self.since.elapsed() >= LONGEST {
+                return Ok(None);
+            }
             if line.is_due() {
                 tell!(
                     "`{}` waits for the CPU outside the queue before getting in line: \
@@ -120,7 +124,6 @@ impl Run<'_> {
             }
             thread::sleep(Duration::from_secs(1));
         }
-        Ok(None)
     }
 
     fn last_overloaded(&self) -> Option<f64> {

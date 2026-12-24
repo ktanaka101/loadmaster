@@ -6,6 +6,8 @@ use std::os::unix::process::CommandExt;
 use std::thread;
 use std::time::Duration;
 
+use rusqlite::Connection;
+
 use crate::sandbox::*;
 
 /// `hold` logs each signal, and goes on.
@@ -99,6 +101,40 @@ fn asked_to_stop_while_it_waits_a_job_leaves_the_line() {
     sandbox.release("hold");
     hold.exits(0);
     assert!(!sandbox.repo.join("ran").exists());
+}
+
+#[test]
+fn a_signal_as_the_command_exits_goes_to_what_it_left() {
+    let sandbox = Sandbox::new(
+        4,
+        "
+        tasks.hold = { weight = 1, cmd = ['sh', '-c', '''
+            sh -c '
+                for signal in HUP TERM; do trap \"echo $signal >> signals\" $signal; done
+                . hold
+            ' - rest &
+            trap : TERM; . hold
+        '''] }
+        ",
+    );
+    let mut hold = sandbox.hold("hold");
+    until(|| sandbox.path("rest.started").exists());
+    let queue = Connection::open(sandbox.path("state/queue-v4.db")).unwrap();
+    queue.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // So that it finds both at one look.
+    hold.signal(libc::SIGSTOP);
+    sandbox.release("hold");
+    thread::sleep(Duration::from_millis(300));
+    hold.signal(libc::SIGTERM);
+    hold.signal(libc::SIGCONT);
+    // At once: whoever asks for a stop may kill `loadmaster` soon after.
+    until(|| sandbox.read("signals") == "TERM\n");
+    until(|| hold.stderr().contains("its slot stays taken"));
+    hold.signal(libc::SIGHUP);
+    queue.execute_batch("COMMIT").unwrap();
+    hold.exits(0);
+    until(|| sandbox.read("signals") == "TERM\nHUP\n");
+    sandbox.release("rest");
 }
 
 fn pid_of_stray(sandbox: &Sandbox) -> u64 {

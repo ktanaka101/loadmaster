@@ -81,6 +81,13 @@ fn what_does_not_work_is_a_problem() {
         let findings = machine.findings(&locked, "queue", 1);
         assert_eq!(findings[0].0, "problem");
     }
+    let mut nowhere = machine.sandbox.loadmaster("doctor");
+    nowhere.env("HOME", "relative");
+    for name in ["LOADMASTER_STATE_DIR", "XDG_STATE_HOME"] {
+        nowhere.env_remove(name);
+    }
+    let found = Process::start(nowhere).exits(1).stdout;
+    assert!(found.contains("problem: queue: cannot find "), "{found}");
 }
 
 #[test]

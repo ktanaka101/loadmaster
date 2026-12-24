@@ -67,6 +67,7 @@ impl Queue {
         let Some(to) = cpu::Ticks::now() else {
             return Ok(None);
         };
+        let at = time::now();
         // A job that ended meanwhile counts as the queue's.
         let granted = cores_in_use(jobs).max(cores_in_use(&load_jobs(&self.conn)?));
         let busy = to.busy_since(from).map(|share| {
@@ -81,7 +82,7 @@ impl Queue {
         tx.execute(
             "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET at = ?1, cores = ?2, outside = ?3",
-            params![time::now(), cores, busy],
+            params![at, cores, busy],
         )?;
         tx.commit()?;
         Ok(busy.map(|busy| Outside { busy, cores }))

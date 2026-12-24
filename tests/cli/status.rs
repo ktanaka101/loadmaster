@@ -58,8 +58,8 @@ fn the_json_lists_every_job_with_why_it_waits() {
     let mut e2e = sandbox.start("run e2e -- a b");
     until(|| sandbox.job("e2e")["state"] == "waiting");
     other.start("run lint --max-wait 0").exits(75);
-    // For the CPU busy outside the queue; the jobs in line do not adapt to it.
-    sandbox.configure_machine("capacity = 4\nresources.db = 1\n");
+    // What holds from now on; the jobs in line keep what they got there with.
+    sandbox.configure_machine("capacity = 4\nresources.db = 3\n");
 
     let mut status = steady(sandbox.json("status"));
     let cpu = status["cpu"].as_object_mut().unwrap();
@@ -114,7 +114,7 @@ fn the_json_lists_every_job_with_why_it_waits() {
         "cores_in_use": 3,
         "cpu": {"busy_beyond_running_jobs": "#", "start_limit": "#"},
         "load_average": "#",
-        "resources": [{"name": "db", "in_use": 1, "capacity": 1}],
+        "resources": [{"name": "db", "in_use": 1, "capacity": 3}],
         "reclaimed": 0,
         "jobs": [
             job(json!({

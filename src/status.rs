@@ -66,7 +66,7 @@ impl Status {
             cores_in_use: queue::cores_in_use(&jobs),
             cpu: outside.map(|outside| Cpu::of(outside, machine.capacity)),
             load_average: cpu::load_average(),
-            resources: resources(&jobs),
+            resources: resources(&jobs, &machine),
             reclaimed: reaped.len(),
             recent: here.map_or_else(Vec::new, |here| ended_lately(&usual.0, here, &jobs)),
             jobs: jobs
@@ -152,14 +152,14 @@ impl Status {
     }
 }
 
-fn resources(jobs: &[Job]) -> Vec<Resource> {
+fn resources(jobs: &[Job], machine: &MachineConfig) -> Vec<Resource> {
     let mut resources: BTreeMap<&str, Resource> = BTreeMap::new();
     for job in jobs {
         for used in &job.uses {
             let resource = resources.entry(&used.name).or_insert_with(|| Resource {
                 name: used.name.clone(),
                 in_use: 0,
-                capacity: None,
+                capacity: machine.resources.get(&used.name).map(|n| n.get()),
             });
             resource.capacity = resource.capacity.or(used.capacity);
             if job.state == JobState::Running {

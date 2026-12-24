@@ -98,18 +98,18 @@ pub fn run(args: Args) -> Result<i32> {
         findings.push(Finding::of("LOADMASTER_MAX_WAIT", Err(e)));
         None
     });
-    let state_dir = config::state_dir()?;
-    let now = queue::open().and_then(|(_, queue)| queue.snapshot());
-    let jobs = now.map(|now| count(now.jobs.len(), "job"));
-    findings.push(Finding::of(
-        "queue",
-        jobs.map(|jobs| format!("{jobs} in {}", tilde(&state_dir))),
-    ));
-    if let Some(settings) = claude_code_settings() {
-        findings.extend(claude_code(&settings, &state_dir, max_wait));
-    }
-    if let Some(config) = codex_config() {
-        findings.push(codex(&config, &state_dir));
+    let queue = queue::open().and_then(|(dir, queue)| {
+        let jobs = count(queue.snapshot()?.jobs.len(), "job");
+        Ok(format!("{jobs} in {}", tilde(&dir)))
+    });
+    findings.push(Finding::of("queue", queue));
+    if let Ok(state_dir) = config::state_dir() {
+        if let Some(settings) = claude_code_settings() {
+            findings.extend(claude_code(&settings, &state_dir, max_wait));
+        }
+        if let Some(config) = codex_config() {
+            findings.push(codex(&config, &state_dir));
+        }
     }
 
     findings.sort_by_key(|finding| finding.level);

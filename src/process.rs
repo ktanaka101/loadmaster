@@ -97,11 +97,14 @@ impl ProcessGroup {
 
     /// Continues them too: a stopped process acts on a signal only then.
     pub fn signal(&self, signal: i32) -> io::Result<()> {
+        if !self.is_alive() {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
         // SAFETY: killpg has no memory-safety preconditions.
         let send = |signal| checked(unsafe { libc::killpg(self.pgid as libc::pid_t, signal) });
-        let sent = send(signal);
+        send(signal)?;
         let _ = send(libc::SIGCONT);
-        sent
+        Ok(())
     }
 }
 
@@ -562,6 +565,8 @@ mod tests {
             };
             assert!(group.leader_exited());
             assert!(!group.is_alive());
+            let gone = group.signal(0).unwrap_err().raw_os_error();
+            assert_eq!(gone, Some(libc::ESRCH));
         }
     }
 

@@ -388,7 +388,8 @@ impl Scenario {
         capacity: u32,
         workload: &str,
     ) -> Scenario {
-        let thousandths = |ran: &Ran| (ran.start, ran.end, (1_000.0 * ran.busy) as u64);
+        // At least one, since the check runs however idle it is.
+        let thousandths = |ran: &Ran| (ran.start, ran.end, (1_000.0 * ran.busy).max(1.0) as u64);
         let mut tasks: BTreeMap<&str, Vec<&Ran>> = BTreeMap::new();
         for ran in ran.iter().filter(|ran| ran.check.workload == workload) {
             tasks.entry(&ran.check.task).or_default().push(ran);
@@ -540,6 +541,11 @@ mod tests {
             lighter,
             (vec![(0, 10_000), (1_000, 11_000)], 9_000.0 / 11_000.0)
         );
+        // And one that only waits for something, for 9 s more.
+        let [first, second] = checks;
+        let idle = check(11_000, 4, 9_000, 0);
+        let (_, over) = replayed(&[first, second, idle], &setting(2, None));
+        assert_eq!(over, 9_000.0 / 20_000.0);
     }
 
     #[test]

@@ -130,7 +130,8 @@ impl RepoConfig {
     }
 
     pub fn load(path: PathBuf) -> Result<RepoConfig> {
-        let text = read(&path)?;
+        let text = fs::read_to_string(&path);
+        let text = text.with_context(|| format!("cannot read {}", path.display()))?;
         Self::parse(path, &text)
     }
 
@@ -255,7 +256,7 @@ impl MachineConfig {
             // A typo in the name would give this process another capacity than the
             // others.
             Err(e) if e.kind() == io::ErrorKind::NotFound && !must_exist => String::new(),
-            _ => read(&path)?,
+            read => read.with_context(|| format!("cannot read {}", path.display()))?,
         };
         Self::parse(&path, &text)
     }
@@ -280,10 +281,6 @@ impl MachineConfig {
             resources: file.resources,
         })
     }
-}
-
-fn read(path: &Path) -> Result<String> {
-    fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
 /// Its `min_version` first, so that an older loadmaster does not stop at a key

@@ -301,6 +301,8 @@ impl Run<'_> {
         record.machine_busy = machine_busy(ticks_before);
         record.signal = status.signal();
         record.stopped = task.stop_sent;
+        // It may have left processes that run on.
+        self.pass_on_signals(&mut task);
         record.ok = status.code().map(|code| {
             self.task
                 .ok_exit_codes
@@ -316,11 +318,7 @@ impl Run<'_> {
                 describe_group(task.group.pgid, &task.group.members())
             );
             let mut pass_on_the_last = || {
-                for signal in self.signals.take() {
-                    if task.group.is_alive() {
-                        task.pass_on(signal);
-                    }
-                }
+                self.pass_on_signals(&mut task);
                 task.stop_sent
             };
             if let Err(e) = ticket.hand_over(&mut pass_on_the_last) {
@@ -347,9 +345,7 @@ impl Run<'_> {
             if let Some(status) = task.child.try_wait()? {
                 return Ok(status);
             }
-            for signal in self.signals.take() {
-                task.pass_on(signal);
-            }
+            self.pass_on_signals(task);
             polls += 1;
             if polls % 50 == 5 {
                 task.look();
@@ -362,6 +358,12 @@ impl Run<'_> {
                 task.pass_on(if kill { libc::SIGKILL } else { libc::SIGTERM });
             }
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn pass_on_signals(&self, task: &mut runner::Task) {
+        for signal in self.signals.take() {
+            task.pass_on(signal);
         }
     }
 
