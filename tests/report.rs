@@ -160,9 +160,7 @@ fn a_run_whose_loadmaster_is_killed_is_still_logged() {
     // The task outlives loadmaster and holds the slot until it exits; then
     // whoever reaps the job logs it.
     sandbox.release("hold");
-    wait_until("the job to be reaped", || {
-        sandbox.snapshot().jobs.is_empty()
-    });
+    wait_until("the job to be reaped", || sandbox.status().jobs.is_empty());
 
     let records = history(&sandbox);
     assert_eq!(records.len(), 1, "{records:?}");
@@ -192,9 +190,7 @@ fn a_run_killed_while_waiting_left_the_line() {
     waiter.wait().unwrap();
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
-    wait_until("the job to be reaped", || {
-        sandbox.snapshot().jobs.is_empty()
-    });
+    wait_until("the job to be reaped", || sandbox.status().jobs.is_empty());
 
     let records = history(&sandbox);
     let lost = records

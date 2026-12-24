@@ -6,7 +6,6 @@
 mod common;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 fn with_least(task: String, least: u32) -> String {
     task.replacen("cmd = ", &format!("min_weight = {least}\ncmd = "), 1)
@@ -37,11 +36,7 @@ fn a_task_that_may_start_with_fewer_cores_takes_what_is_left() {
 
     // It says so, as data too.
     let mut waiter = sandbox.spawn(&["run", "all"]);
-    wait_until("`all` to wait", || {
-        sandbox
-            .job("all")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("all", "waiting");
     let status: serde_json::Value =
         serde_json::from_slice(&sandbox.run(&["status", "--json"]).stdout).unwrap();
     assert_eq!(status["protocol"], 2);

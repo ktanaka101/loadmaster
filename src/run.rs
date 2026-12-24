@@ -1,12 +1,57 @@
 //! `loadmaster run`: getting in line, waiting, running the task, and runs
 //! nested in a job.
 
-use crate::cli::cancel::cancel_signal;
-use crate::cli::held::{holder_here, take_refusals};
-use crate::cli::words::{self, who};
-use crate::*;
-use loadmaster::usual::Usual;
-use std::io::IsTerminal;
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::EXIT_ERROR;
+use crate::cancel::cancel_signal;
+use crate::check;
+use crate::config::{self, MachineConfig, RepoConfig, Task};
+use crate::error::{Error, Result};
+use crate::held::{holder_here, take_refusals};
+use crate::history::{self, HISTORY_FILE, Outcome, Record, millis};
+use crate::process::{self, ProcessId};
+use crate::queue::{
+    self, Admission, Cause, JobId, JobRequest, JobState, PARK_TTL, QUEUE_DB_FILE, Queue, Snapshot,
+    Ticket, Use, Wait, other_queues,
+};
+use crate::report::{self, format_duration};
+use crate::runner::{self, HELD_ENV, Signals, SpawnError, WEIGHT_ENV};
+use crate::usual::Usual;
+use crate::words::{display_command, format_ahead, quiet, say, tell, who};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Task name, as defined under [tasks] in .loadmaster.toml
+    task: String,
+
+    /// Give up after waiting this long and exit with code 75, keeping the place
+    /// in line: running the same command again from the same directory resumes
+    /// it. Defaults to $LOADMASTER_MAX_WAIT; empty or unset means no limit
+    #[arg(long, value_name = "SECONDS")]
+    max_wait: Option<u64>,
+
+    /// Extra arguments, appended to the task's cmd
+    #[arg(last = true, value_name = "ARGS")]
+    args: Vec<String>,
+}
+
+/// `--max-wait` elapsed; the job keeps its place in line (EX_TEMPFAIL).
+const EXIT_GAVE_UP: i32 = 75;
+const EXIT_CANNOT_EXECUTE: i32 = 126;
+const EXIT_NOT_FOUND: i32 = 127;
+
+/// The default for `--max-wait`.
+const MAX_WAIT_ENV: &str = "LOADMASTER_MAX_WAIT";
+
+pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A line at least this often while waiting, on a terminal: someone reads
 /// it as it comes.
@@ -34,7 +79,7 @@ const OUTSIDE_HOLD: Duration = Duration::from_secs(600);
 /// How long ago that failure may have ended for the run to wait.
 const OUTSIDE_RECENT: Duration = Duration::from_secs(1800);
 
-pub(crate) fn run(args: RunArgs) -> Result<i32> {
+pub fn run(args: Args) -> Result<i32> {
     let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
     let repo = RepoConfig::discover(&cwd)?;
     let task = repo.task(&args.task)?;
@@ -69,7 +114,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
     let checkout = fs::canonicalize(repo.dir()).unwrap_or_else(|_| repo.dir().to_owned());
 
     let signals = Signals::install().map_err(|e| Error::io("cannot install signal handlers", e))?;
-    let (state_dir, queue) = open_queue()?;
+    let (state_dir, queue) = queue::open()?;
     if !machine.measure_only
         && let Some(others) = other_queues(&state_dir)
     {
@@ -95,7 +140,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
         stop_signal: task.stop_signal,
         asked_at: queued_at,
     };
-    let rerun = words::rerun(&task.name, args.max_wait, &args.args);
+    let rerun = rerun(&task.name, args.max_wait, &args.args);
     if machine.adapt_to_outside_cpu
         && !machine.measure_only
         && let Some(share) = failed_saturated(&state_dir, &task.name, &checkout)
@@ -216,7 +261,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
                     who(record.job, &task.name),
                     format_duration(wait_started.elapsed()),
                     format_ahead(wait.ahead),
-                    words::waits_for(&wait, None, &Usual::default()),
+                    waits_for(&wait, None, &Usual::default()),
                 );
                 say!(
                     "loadmaster: next: run `{rerun}` again from {} within {}s: it resumes its \
@@ -238,7 +283,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
         return result;
     }
     // How it ended is the last line, after what else there is to say.
-    let mut ended = None;
+    let mut last = None;
     match &result {
         Ok(code) => {
             record.exit_code = Some(*code);
@@ -271,7 +316,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
                 }
             }
             let ran = record.run_ms.map(Duration::from_millis);
-            ended = Some(words::ended(&record, *code, ran)).filter(|line| !line.is_empty());
+            last = Some(ended(&record, *code, ran)).filter(|line| !line.is_empty());
         }
         Err(_) => {
             record.outcome = Outcome::Error;
@@ -279,7 +324,7 @@ pub(crate) fn run(args: RunArgs) -> Result<i32> {
         }
     }
     log(&record);
-    if let Some(line) = ended {
+    if let Some(line) = last {
         tell!("loadmaster: {line}");
     }
     result
@@ -418,7 +463,7 @@ fn wait_turn(
                     }
                     return Ok(Turn::GaveUp(wait));
                 }
-                let about = words::wait_key(&wait);
+                let about = wait_key(&wait);
                 let due = said
                     .as_ref()
                     .is_none_or(|(at, last)| wait_line_due(live, at.elapsed(), *last != about));
@@ -435,7 +480,7 @@ fn wait_turn(
                     let usual = usual.get_or_insert_with(|| Usual::load(state_dir));
                     // For who holds it; without, the line still says what.
                     let snapshot = queue.snapshot().ok();
-                    let what = words::waits_for(&wait, snapshot.as_ref(), usual);
+                    let what = waits_for(&wait, snapshot.as_ref(), usual);
                     let state = match said {
                         None => "is waiting".to_owned(),
                         Some(_) => format!("has waited {}", format_duration(started.elapsed())),
@@ -654,7 +699,7 @@ fn name_processes(processes: &[process::Descendant]) -> String {
 
 /// The processes holding a slot whose task's command exited: its process
 /// group's members, or the group if none can be seen.
-pub(crate) fn name_group(group: &process::ProcessGroup) -> String {
+pub fn name_group(group: &process::ProcessGroup) -> String {
     let members = group.members();
     if members.is_empty() {
         format!("process group {}", group.pgid)
@@ -907,7 +952,7 @@ fn run_nested(value: &str, repo: &RepoConfig, task: &Task, mut command: Command)
 
 /// `$LOADMASTER_MAX_WAIT`, where empty means unset, as for LOADMASTER_HELD:
 /// a script can turn the limit off for its steps by setting it to "".
-pub(crate) fn max_wait_from_env() -> Result<Option<u64>> {
+pub fn max_wait_from_env() -> Result<Option<u64>> {
     let Some(value) = env::var_os(MAX_WAIT_ENV) else {
         return Ok(None);
     };
@@ -924,6 +969,116 @@ pub(crate) fn max_wait_from_env() -> Result<Option<u64>> {
             value,
             expected: "a whole number of seconds",
         })
+}
+
+/// The command that resumes the place of a run that gave up: the same task
+/// and extra arguments, from the same directory.
+fn rerun(task: &str, max_wait: Option<u64>, args: &[String]) -> String {
+    let mut words = vec!["loadmaster".to_owned(), "run".to_owned(), task.to_owned()];
+    if let Some(secs) = max_wait {
+        words.extend(["--max-wait".to_owned(), secs.to_string()]);
+    }
+    if !args.is_empty() {
+        words.push("--".to_owned());
+        words.extend(args.iter().cloned());
+    }
+    display_command(&words, &[])
+}
+
+/// What a waiting job waits for and who holds it: "for 4 cores (8 of 8 in
+/// use); running: #41 `e2e` for 1m02s (usually 3m10s)".
+fn waits_for(wait: &Wait, snapshot: Option<&Snapshot>, usual: &Usual) -> String {
+    let mut text = format!("for {}", wait.waits_for());
+    let Some(snapshot) = snapshot else {
+        return text;
+    };
+    // The jobs ahead that hold what it waits for, each once.
+    let mut holders: Vec<JobId> = Vec::new();
+    for shortage in &wait.short {
+        if let Cause::InUse { by, .. } = &shortage.cause {
+            for job in by {
+                if !holders.contains(&job.id) {
+                    holders.push(job.id);
+                }
+            }
+        }
+    }
+    let now = SystemTime::now();
+    let running: Vec<String> = holders
+        .iter()
+        .filter_map(|id| snapshot.jobs.iter().find(|job| job.id == *id))
+        .filter(|job| job.state == JobState::Running)
+        .map(|job| {
+            let mut part = who(job.id, &job.task);
+            if let Some(ran) = job.started_at.and_then(|t| now.duration_since(t).ok()) {
+                part += &format!(" for {}", format_duration(ran));
+            }
+            if let Some(usual) = usual.of_job(job) {
+                part += &format!(" (usually {})", format_duration(usual.median));
+            }
+            part
+        })
+        .collect();
+    const SHOWN: usize = 3;
+    if !running.is_empty() {
+        let more = running.len().saturating_sub(SHOWN);
+        text += "; running: ";
+        text += &running[..running.len().min(SHOWN)].join(", ");
+        if more > 0 {
+            text += &format!(" and {more} more");
+        }
+    }
+    text
+}
+
+/// What a wait line is about: its place and, for each shortage, what and
+/// who. A line is said again when this changes; the numbers in use change
+/// too often to count.
+fn wait_key(wait: &Wait) -> String {
+    let parts: Vec<String> = wait
+        .short
+        .iter()
+        .map(|s| match &s.cause {
+            Cause::InUse { by, .. } => {
+                let ids: Vec<String> = by.iter().map(|j| j.id.to_string()).collect();
+                format!("{:?} in use by {}", s.need, ids.join(","))
+            }
+            Cause::BesideStart { start, .. } => format!("{:?} beside {}", s.need, start.id),
+        })
+        .collect();
+    format!("{} ahead; {}", wait.ahead, parts.join("; "))
+}
+
+/// How a run ended, for its last line. `ran` is how long the task ran,
+/// `waited` how long it waited first.
+fn ended(record: &Record, code: i32, ran: Option<Duration>) -> String {
+    let who = who(record.job, record.task);
+    let waited = Duration::from_millis(record.wait_ms);
+    let waited = if waited >= Duration::from_secs(1) {
+        format!("; waited {}", format_duration(waited))
+    } else {
+        String::new()
+    };
+    let ran = ran.map_or(String::new(), |d| format!(" in {}", format_duration(d)));
+    match record.outcome {
+        Outcome::Exited => match (record.signal, record.ok) {
+            (Some(signal), _) => format!(
+                "{who} was killed by {}{ran} (exit {code}{waited})",
+                runner::signal_name(signal)
+            ),
+            (None, _) if record.stopped => {
+                format!("{who} stopped as asked{ran} (exit {code}{waited})")
+            }
+            (None, Some(true)) => format!("{who} passed{ran} (exit {code}{waited})"),
+            (None, _) => format!("{who} failed{ran} (exit {code}{waited})"),
+        },
+        Outcome::Interrupted => {
+            format!("{who} left the line without running (exit {code}{waited})")
+        }
+        Outcome::SpawnFailed => format!("{who} could not start (exit {code})"),
+        // Said where they happen.
+        Outcome::GaveUp | Outcome::Error | Outcome::Lost | Outcome::Canceled => String::new(),
+    }
 }
 
 fn spawn_failure_code(err: &io::Error) -> i32 {

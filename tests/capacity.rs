@@ -42,7 +42,7 @@ fn concurrent_weight_never_exceeds_capacity() {
         let (sandbox, done, max_used) = (sandbox.clone(), done.clone(), max_used.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
-                max_used.fetch_max(sandbox.snapshot().used(), Ordering::SeqCst);
+                max_used.fetch_max(sandbox.status().cores_in_use, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(5));
             }
         })
@@ -89,7 +89,7 @@ fn concurrent_weight_never_exceeds_capacity() {
         max_used <= u64::from(CAPACITY),
         "queue recorded {max_used} in use"
     );
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
 }
 
 #[test]
@@ -109,11 +109,7 @@ fn a_weight_above_the_capacity_runs_alone() {
         .stderr(std::fs::File::create(sandbox.path("big.err")).unwrap())
         .spawn()
         .unwrap();
-    wait_until("big to wait for the whole capacity", || {
-        sandbox
-            .job("big")
-            .is_some_and(|j| j.state == loadmaster::queue::JobState::Waiting)
-    });
+    sandbox.wait_for_state("big", "waiting");
     assert_eq!(sandbox.job("big").unwrap().weight, 4);
 
     sandbox.release("hold");

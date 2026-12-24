@@ -8,7 +8,6 @@ use std::thread;
 use std::time::Duration;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 #[test]
 fn big_job_is_not_overtaken_by_later_small_jobs() {
@@ -41,7 +40,7 @@ fn big_job_is_not_overtaken_by_later_small_jobs() {
     let read_log = || std::fs::read_to_string(log.path()).unwrap();
     let got_in_line = |label: &str| {
         read_log().contains(&format!("start {label}\n"))
-            || sandbox.snapshot().jobs.iter().any(|j| j.args == [label])
+            || sandbox.status().jobs.iter().any(|j| j.args == [label])
     };
 
     let mut holder = sandbox.spawn(&["run", "hold"]);
@@ -62,11 +61,7 @@ fn big_job_is_not_overtaken_by_later_small_jobs() {
     );
 
     let mut big = sandbox.spawn(&["run", "big"]);
-    wait_until("the big job to wait", || {
-        sandbox
-            .job("big")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("big", "waiting");
     let mut after: Vec<_> = (0..5).map(|i| small(&format!("after-{i}"))).collect();
 
     // Once the earlier small jobs are done, a slot is free and a later small

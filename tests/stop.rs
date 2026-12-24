@@ -7,7 +7,6 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
-use loadmaster::process::ProcessId;
 
 /// `task` (from [`sh_task`]) stopped with `signal`.
 fn stopped_with(task: String, signal: &str) -> String {
@@ -56,7 +55,7 @@ fn wait_for_signals(sandbox: &Sandbox, runner: &mut Child, n: usize) {
     while sandbox.read("signals").lines().count() < n {
         if Instant::now() >= deadline {
             let task: Option<u32> = sandbox.read("hold.pid").trim().parse().ok();
-            let task_runs = task.is_some_and(|pid| matches!(ProcessId::of(pid), Ok(Some(_))));
+            let task_runs = task.is_some_and(|pid| signal(pid, 0));
             panic!(
                 "the task logged {:?}, not {n} signals; a process with its PID ({task:?}) \
                  {}; loadmaster {:?}, and said: {:?}",
@@ -210,7 +209,7 @@ fn processes_left_running_outside_the_group_are_named() {
         ) && err.contains(&format!("({pid} `")),
         "{err}"
     );
-    assert!(sandbox.snapshot().jobs.is_empty(), "no slot is held for it");
+    assert!(sandbox.status().jobs.is_empty(), "no slot is held for it");
 }
 
 #[test]
@@ -267,5 +266,7 @@ fn a_process_started_just_before_a_cancel_is_named() {
 
 #[test]
 fn a_process_started_just_before_a_sigterm_is_named() {
-    stopped_just_after_leaving(|_, loadmaster| signal(loadmaster, libc::SIGTERM));
+    stopped_just_after_leaving(|_, loadmaster| {
+        signal(loadmaster, libc::SIGTERM);
+    });
 }

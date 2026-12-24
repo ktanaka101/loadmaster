@@ -1,13 +1,34 @@
 //! `loadmaster status`.
 
-use crate::cli::run::name_group;
-use crate::*;
-use loadmaster::report::{Check, CheckResult};
-use loadmaster::usual::{self, Usual};
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-pub(crate) fn status(args: StatusArgs) -> Result<i32> {
+use crate::config::{MachineConfig, RepoConfig};
+use crate::error::Result;
+use crate::history::{self, HISTORY_FILE};
+use crate::json;
+use crate::process;
+use crate::queue::{self, Admission, Decision, Job, JobId, JobState, PARK_TTL, other_queues};
+use crate::report::{self, Check, CheckResult, format_duration};
+use crate::run::name_group;
+use crate::usual::{self, Usual};
+use crate::words::{format_ahead, print, tilde};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// List every job, not only this checkout's and the jobs in their way
+    #[arg(long)]
+    all: bool,
+    /// Print it as JSON, in the documented format, for tools; it lists every job
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run(args: Args) -> Result<i32> {
     let machine = MachineConfig::load()?;
-    let (state_dir, queue) = open_queue()?;
+    let (state_dir, queue) = queue::open()?;
     let snapshot = queue.snapshot()?;
     // Each job adapts as the machine config it got in line with said.
     let adapting = machine.adapt_to_outside_cpu && !machine.measure_only;
@@ -27,7 +48,7 @@ pub(crate) fn status(args: StatusArgs) -> Result<i32> {
     let moving = snapshot.moving;
     let ours = snapshot.protocol == queue::PROTOCOL;
     let explained = if ours {
-        queue::explain_with_cores(&snapshot.jobs, outside)
+        queue::explain(&snapshot.jobs, outside)
     } else {
         Vec::new()
     };
@@ -234,7 +255,7 @@ fn resources_in_use<'j>(
 /// running job whose loadmaster is gone is orphaned while its task's command
 /// runs, and lingering once that exited and processes it left in its group
 /// hold the slot.
-pub(crate) fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
+pub fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
     match job.state {
         JobState::Running if job.is_orphaned() => {
             // Handed over to its task's group, it got there then; when a
@@ -255,11 +276,7 @@ pub(crate) fn shown_state(job: &Job) -> (&'static str, Option<SystemTime>) {
 /// jobs its line refers to: those ahead of it that have not started, and
 /// those its wait names (what holds what it waits for, the job ahead it would
 /// not fit beside, the jobs whose records set its limits).
-fn in_their_way(
-    jobs: &[Job],
-    explained: &[(JobId, Admission, Option<u32>)],
-    here: &Path,
-) -> Vec<JobId> {
+fn in_their_way(jobs: &[Job], explained: &[Decision], here: &Path) -> Vec<JobId> {
     let mut ids: Vec<JobId> = Vec::new();
     for (at, job) in jobs.iter().enumerate() {
         if job.checkout != here {
@@ -269,9 +286,7 @@ fn in_their_way(
         if job.state != JobState::Waiting || job.measure_only {
             continue;
         }
-        if let Some((_, Admission::Waiting(wait), _)) =
-            explained.iter().find(|(id, _, _)| *id == job.id)
-        {
+        if let Some(Admission::Waiting(wait)) = decision_of(job, explained).map(|d| &d.admission) {
             ids.extend(
                 jobs[..at]
                     .iter()
@@ -282,6 +297,10 @@ fn in_their_way(
         }
     }
     ids
+}
+
+fn decision_of<'d>(job: &Job, explained: &'d [Decision]) -> Option<&'d Decision> {
+    explained.iter().find(|decision| decision.id == job.id)
 }
 
 /// "1 job", "3 jobs".
@@ -316,7 +335,7 @@ fn states(jobs: &[&Job]) -> String {
 /// the others are listed for being in their way.
 fn job_lines(
     jobs: &[&Job],
-    explained: &[(JobId, Admission, Option<u32>)],
+    explained: &[Decision],
     here: Option<&Path>,
     usual: &Usual,
     only_here_why: bool,
@@ -366,7 +385,7 @@ fn job_lines(
             out += "\n";
             continue;
         }
-        let decision = explained.iter().find(|(id, _, _)| *id == job.id);
+        let decision = decision_of(job, explained);
         let why = match state {
             "lingering" => job.child.map(|group| {
                 format!(
@@ -393,8 +412,8 @@ fn job_lines(
                 ))
             }
             "waiting" if job.measure_only => None,
-            "waiting" => decision.map(|(_, admission, cores)| match (admission, cores) {
-                (Admission::Admitted, Some(cores)) if *cores < job.weight => {
+            "waiting" => decision.map(|d| match (&d.admission, d.cores) {
+                (Admission::Admitted, Some(cores)) if cores < job.weight => {
                     format!("about to start, with {cores} of its {} cores", job.weight)
                 }
                 (Admission::Admitted, _) => "about to start".to_owned(),
@@ -444,7 +463,7 @@ fn recent_lines(recent: &[Check]) -> String {
 }
 
 /// A check's result in `status --json`: one of a fixed set of values.
-pub(crate) fn result_code(result: CheckResult) -> &'static str {
+pub fn result_code(result: CheckResult) -> &'static str {
     match result {
         CheckResult::Passed => "passed",
         CheckResult::Failed => "failed",

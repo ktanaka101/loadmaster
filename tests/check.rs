@@ -91,11 +91,7 @@ fn a_scenario_is_judged_as_the_queue_it_was_captured_from() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "e2e"]);
-    wait_until("e2e to wait", || {
-        sandbox
-            .job("e2e")
-            .is_some_and(|j| j.state == loadmaster::queue::JobState::Waiting)
-    });
+    sandbox.wait_for_state("e2e", "waiting");
     let captured = sandbox.path("status.json");
     std::fs::write(&captured, sandbox.run(&["status", "--json"]).stdout).unwrap();
     let status = stdout(&sandbox.run(&["status"]));

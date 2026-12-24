@@ -3,7 +3,6 @@
 mod common;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 #[test]
 fn empty_queue() {
@@ -29,11 +28,7 @@ fn shows_running_and_waiting_jobs() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "e2e"]);
-    wait_until("e2e to wait", || {
-        sandbox
-            .job("e2e")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("e2e", "waiting");
 
     let out = stdout(&sandbox.run(&["status"]));
     assert!(
@@ -176,64 +171,6 @@ fn fresh_queue_survives_a_stampede() {
 }
 
 #[test]
-fn jobs_running_in_another_versions_queue_are_told_of() {
-    let sandbox = Sandbox::new(4, &sh_task("lint", 1, "true"));
-    // The queue of another layout, holding a job for a live loadmaster.
-    let mut owner = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    let pid = owner.id();
-    let start = loadmaster::process::ProcessId::of(pid)
-        .unwrap()
-        .unwrap()
-        .start_time;
-    std::fs::create_dir_all(&sandbox.state).unwrap();
-    let other = rusqlite::Connection::open(sandbox.state.join("queue-v2.db")).unwrap();
-    other
-        .execute_batch(&format!(
-            "CREATE TABLE jobs (id INTEGER PRIMARY KEY, task TEXT, state TEXT,
-                 owner_pid INTEGER, owner_start INTEGER, child_pgid INTEGER,
-                 child_start INTEGER);
-             INSERT INTO jobs (task, state, owner_pid, owner_start)
-                 VALUES ('e2e', 'running', {pid}, {start}), ('e2e', 'waiting', {pid}, {start});"
-        ))
-        .unwrap();
-    drop(other);
-    let told = "2 job(s) in the queue of another loadmaster version, which this one does not \
-                count (queue-v2.db: running `e2e`, waiting `e2e`)";
-
-    let out = stdout(&sandbox.run(&["status"]));
-    assert!(out.contains(&format!("\n{told}\n")), "{out}");
-    let json: serde_json::Value =
-        serde_json::from_slice(&sandbox.run(&["status", "--json"]).stdout).unwrap();
-    assert_eq!(
-        json["other_queues"],
-        serde_json::json!([{
-            "file": "queue-v2.db",
-            "readable": true,
-            "running": ["e2e"],
-            "waiting": ["e2e"],
-            "parked": [],
-        }])
-    );
-    let output = sandbox.run(&["run", "lint"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains(&format!(
-            "loadmaster: warning: {told}; give every agent on this machine 0.12 or later\n"
-        )),
-        "{}",
-        stderr(&output)
-    );
-
-    owner.kill().unwrap();
-    owner.wait().unwrap();
-    let out = stdout(&sandbox.run(&["status"]));
-    assert!(!out.contains("another loadmaster version"), "{out}");
-}
-
-#[test]
 fn status_as_json_says_what_the_table_says() {
     let probe = Sandbox::new(4, "");
     let tasks = sh_task("hold", 3, &probe.hold_script("hold")) + &sh_task("e2e", 4, "true");
@@ -242,11 +179,7 @@ fn status_as_json_says_what_the_table_says() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "e2e"]);
-    wait_until("e2e to wait", || {
-        sandbox
-            .job("e2e")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("e2e", "waiting");
 
     let output = sandbox.run(&["status", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));

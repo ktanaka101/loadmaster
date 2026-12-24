@@ -8,7 +8,6 @@ use std::path::Path;
 use std::process::Output;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 const NOT_HELD: i32 = 1;
 
@@ -80,11 +79,7 @@ fn a_stale_bogus_or_waiting_id_is_not_held() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "big"]);
-    wait_until("a waiting job", || {
-        sandbox
-            .job("big")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("big", "waiting");
     let waiting = sandbox.job("big").unwrap().id.to_string();
 
     for value in [finished, "999999", &waiting, "not-a-number", " "] {

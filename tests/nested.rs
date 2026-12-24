@@ -6,7 +6,6 @@
 mod common;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 fn sandbox(ran_marker: &str) -> Sandbox {
     let probe = Sandbox::new(4, "");
@@ -40,7 +39,7 @@ fn nested_run_does_not_deadlock() {
         .unwrap_or_else(|| panic!("unexpected output: {out:?}"));
     assert!(held > 0);
     assert!(out.ends_with("weight=4 args=from-outer\n"), "{out}");
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
 }
 
 #[test]
@@ -57,11 +56,7 @@ fn stale_or_bogus_held_is_rejected() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "inner"]);
-    wait_until("a waiting job", || {
-        sandbox
-            .job("inner")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("inner", "waiting");
     let waiting_id = sandbox.job("inner").unwrap().id.to_string();
     let running_id = sandbox.job("hold").unwrap().id;
     let assert_rejected = |value: &str| {

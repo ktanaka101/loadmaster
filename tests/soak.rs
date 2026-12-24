@@ -146,13 +146,13 @@ fn agents_under_timeouts_and_crashes() {
 
     // Orphaned tasks (their loadmaster was killed) finish on their own; then
     // nothing may be left holding capacity.
-    wait_until("the queue to drain", || sandbox.snapshot().jobs.is_empty());
+    wait_until("the queue to drain", || sandbox.status().jobs.is_empty());
     let leftover: Vec<_> = std::fs::read_dir(&markers)
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|name| {
             let pid: u32 = name.split('.').next().unwrap().parse().unwrap();
-            loadmaster::process::ProcessId::of(pid).unwrap().is_some()
+            signal(pid, 0)
         })
         .collect();
     let excess = std::fs::read_to_string(&violations).unwrap_or_default();
@@ -249,7 +249,7 @@ fn canceler(sandbox: &Sandbox, stats: &Stats, until: Instant) {
             .root
             .path()
             .join(CHECKOUTS[rng.below(CHECKOUTS.len() as u64) as usize]);
-        let jobs = sandbox.snapshot().jobs;
+        let jobs = sandbox.status().jobs;
         let mut args: Vec<String> = match rng.below(3) {
             0 => vec!["--here".into()],
             _ if jobs.is_empty() => continue,

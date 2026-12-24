@@ -6,7 +6,6 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use loadmaster::queue::JobState;
 
 fn sandbox(log: &std::path::Path) -> Sandbox {
     let probe = Sandbox::new(4, "");
@@ -38,7 +37,7 @@ fn rerun_after_max_wait_resumes_the_original_place() {
         stderr(&gave_up)
     );
     let parked = sandbox.job("test").unwrap();
-    assert_eq!(parked.state, JobState::Parked);
+    assert_eq!(parked.state, "parked");
     let history = std::fs::read_to_string(sandbox.state.join("history.jsonl")).unwrap();
     let record: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
     assert_eq!(record["outcome"], "gave_up");
@@ -68,7 +67,7 @@ fn rerun_after_max_wait_resumes_the_original_place() {
     });
     let job = sandbox.job("test").unwrap();
     assert_eq!(job.id, parked.id, "kept the original place");
-    assert_eq!(job.state, JobState::Waiting);
+    assert_eq!(job.state, "waiting");
 
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
@@ -117,11 +116,7 @@ fn an_empty_max_wait_in_the_environment_means_no_limit() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    wait_until("a waiting job", || {
-        sandbox
-            .job("test")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("test", "waiting");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(waiter.try_wait().unwrap().is_none(), "still waiting");
 
@@ -158,7 +153,7 @@ fn an_invalid_max_wait_in_the_environment_is_an_error() {
         "{}",
         stderr(&output)
     );
-    assert!(sandbox.snapshot().jobs.is_empty(), "nothing was queued");
+    assert!(sandbox.status().jobs.is_empty(), "nothing was queued");
 }
 
 #[test]

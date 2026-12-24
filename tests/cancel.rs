@@ -7,7 +7,6 @@ mod common;
 use std::process::Stdio;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 /// `hold` runs until released, logging each SIGTERM to `term`; `test` needs
 /// the whole capacity.
@@ -23,19 +22,13 @@ fn sandbox() -> Sandbox {
     probe
 }
 
-fn wait_for_state(sandbox: &Sandbox, task: &str, state: JobState) {
-    wait_until(&format!("`{task}` to be {state:?}"), || {
-        sandbox.job(task).is_some_and(|j| j.state == state)
-    });
-}
-
 #[test]
 fn cancels_a_waiting_job() {
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "test"]);
-    wait_for_state(&sandbox, "test", JobState::Waiting);
+    sandbox.wait_for_state("test", "waiting");
 
     let output = sandbox.run(&["cancel", "2"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -47,7 +40,7 @@ fn cancels_a_waiting_job() {
     // Gone when cancel returns, and the run left the line as on a SIGTERM.
     assert!(sandbox.job("test").is_none());
     assert_eq!(wait(&mut waiter).code(), Some(143));
-    assert_eq!(sandbox.job("hold").unwrap().state, JobState::Running);
+    assert_eq!(sandbox.job("hold").unwrap().state, "running");
 
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
@@ -84,7 +77,7 @@ fn cancels_a_running_job_through_its_loadmaster() {
         "term\n",
         "one SIGTERM, forwarded once"
     );
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
 }
 
 #[test]
@@ -102,7 +95,7 @@ fn kill_ends_a_task_that_ignores_sigterm() {
     let output = sandbox.run(&["cancel", "--kill", "1"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(wait(&mut run).code(), Some(137));
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
 }
 
 #[test]
@@ -133,7 +126,7 @@ fn here_cancels_only_this_checkouts_jobs() {
         stdout(&output)
     );
     assert_eq!(wait(&mut ours).code(), Some(3));
-    let left = sandbox.snapshot().jobs;
+    let left = sandbox.status().jobs;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, 1, "the other checkout's job keeps running");
 
@@ -172,7 +165,7 @@ fn drops_a_kept_place_and_names_unknown_jobs() {
     wait_until("the task to start", || sandbox.started("hold"));
     let gave_up = sandbox.run(&["run", "--max-wait", "0", "test"]);
     assert_eq!(gave_up.status.code(), Some(75));
-    assert_eq!(sandbox.job("test").unwrap().state, JobState::Parked);
+    assert_eq!(sandbox.job("test").unwrap().state, "parked");
 
     let output = sandbox.run(&["cancel", "2", "9"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -188,14 +181,11 @@ fn drops_a_kept_place_and_names_unknown_jobs() {
 fn continues_a_stopped_loadmaster_whose_task_has_ended() {
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
-    let group = sandbox.job("hold").unwrap().child.unwrap();
+    let group = sandbox.wait_for_group("hold");
     // Ctrl-Z on loadmaster; the task then ends, but nobody frees its slot.
     signal(holder.id(), libc::SIGSTOP);
     sandbox.release("hold");
-    wait_until("the task to end", || !group.is_alive());
+    wait_for_group_to_end(group);
 
     let output = sandbox.run(&["cancel", "--kill", "1"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -205,7 +195,7 @@ fn continues_a_stopped_loadmaster_whose_task_has_ended() {
         stdout(&output)
     );
     assert!(wait(&mut holder).success(), "the task had passed");
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
 }
 
 #[test]
@@ -226,7 +216,7 @@ fn a_waiting_job_leaves_on_request_without_a_signal() {
         });
     }
     let mut waiter = cmd.spawn().unwrap();
-    wait_for_state(&sandbox, "test", JobState::Waiting);
+    sandbox.wait_for_state("test", "waiting");
 
     let output = sandbox.run(&["cancel", "2"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -283,9 +273,7 @@ fn says_why_when_it_must_continue_a_loadmaster_but_may_not() {
     // is not allowed here.
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
+    sandbox.wait_for_group("hold");
     signal(holder.id(), libc::SIGSTOP);
 
     let output = cancel_in_sandbox(&sandbox, &["1"]);
@@ -389,7 +377,7 @@ fn continues_a_stopped_loadmaster_to_take_the_request() {
         });
     }
     let mut waiter = cmd.spawn().unwrap();
-    wait_for_state(&sandbox, "test", JobState::Waiting);
+    sandbox.wait_for_state("test", "waiting");
     signal(waiter.id(), libc::SIGSTOP);
 
     let output = sandbox.run(&["cancel", "2"]);
@@ -478,9 +466,7 @@ fn a_cancel_refused_in_a_sandbox_does_not_stop_one_from_outside() {
     // it is refused, outside it is not.
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
+    sandbox.wait_for_group("hold");
     signal(holder.id(), libc::SIGSTOP);
     assert_eq!(cancel_in_sandbox(&sandbox, &["1"]).status.code(), Some(125));
 

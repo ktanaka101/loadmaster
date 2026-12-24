@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use common::*;
-use loadmaster::queue::JobState;
 
 /// `e2e-hold` keeps a database until released; `e2e` and `lint` log to
 /// `log` and exit.
@@ -66,9 +65,7 @@ fn hold_database(sandbox: &Sandbox) -> Child {
 
 fn wait_for_waiting(sandbox: &Sandbox, task: &str) {
     wait_until(&format!("`{task}` to wait"), || {
-        sandbox
-            .job(task)
-            .is_some_and(|j| j.state == JobState::Waiting)
+        sandbox.job(task).is_some_and(|j| j.state == "waiting")
     });
 }
 
@@ -89,7 +86,7 @@ fn a_lint_passes_an_e2e_run_waiting_for_a_database() {
     // The CPU is mostly free, and lint needs no database.
     let lint = sandbox.run(&["run", "lint"]);
     assert!(lint.status.success(), "{}", stderr(&lint));
-    assert_eq!(sandbox.job("e2e").unwrap().state, JobState::Waiting);
+    assert_eq!(sandbox.job("e2e").unwrap().state, "waiting");
 
     sandbox.release("hold");
     assert!(wait(&mut holder).success());
@@ -286,7 +283,7 @@ fn a_check_starts_beside_one_waiting_for_what_a_long_run_holds() {
     );
     let lint = sandbox.run(&["run", "lint", "--max-wait", "0"]);
     assert!(lint.status.success(), "{}", stderr(&lint));
-    assert_eq!(sandbox.job("unit").unwrap().state, JobState::Waiting);
+    assert_eq!(sandbox.job("unit").unwrap().state, "waiting");
 
     sandbox.release("ui");
     assert!(wait(&mut ui).success());

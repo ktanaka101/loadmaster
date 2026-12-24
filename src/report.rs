@@ -5,11 +5,72 @@
 //! capacity), so a measure-only baseline can be compared with admission.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use crate::history::{Entry, Outcome};
+use crate::config;
+use crate::error::{Error, Result};
+use crate::history::{self, Entry, HISTORY_FILE, Outcome};
+use crate::process;
 use crate::queue::PARK_TTL;
+use crate::words::print;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Only checks that got in line from this time on: a period ago (12h,
+    /// 7d, 2w) or a local time (2026-10-12T16:44, 2026-10-12)
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    since: Option<Time>,
+
+    /// Only checks that got in line before this time, given like --since
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    until: Option<Time>,
+
+    /// Only checks run from a directory whose path contains TEXT, e.g. a
+    /// project name shared by its worktrees
+    #[arg(long, value_name = "TEXT")]
+    dir: Option<String>,
+    /// Only checks with an extra argument (after `--`) that contains TEXT,
+    /// e.g. a flag tried with a task
+    #[arg(long, value_name = "TEXT")]
+    args: Option<String>,
+    /// Print it as JSON, for tools
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run(args: Args) -> Result<i32> {
+    let path = config::state_dir()?.join(HISTORY_FILE);
+    let (entries, unreadable) = match history::read(&path) {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), 0),
+        Err(e) => return Err(Error::io(format!("cannot read {}", path.display()), e)),
+    };
+    let now = history::unix_ms(SystemTime::now());
+    let since = args.since.map(|time| time.at(now));
+    let until = args.until.map(|time| time.at(now));
+    if let (Some(since), Some(until)) = (since, until)
+        && until <= since
+    {
+        return Err(Error::Usage("--until must be after --since".to_owned()));
+    }
+    let options = Options {
+        source: &path,
+        since,
+        until,
+        dir: args.dir.as_deref(),
+        args: args.args.as_deref(),
+        unreadable,
+        cpus: process::online_cpus(),
+    };
+    if args.json {
+        print(&format!("{:#}\n", json(&entries, &options)));
+    } else {
+        print(&render(&entries, &options));
+    }
+    Ok(0)
+}
 
 /// How long after giving up a re-run can still have resumed the place: the
 /// parked job's lifetime, plus slack for a busy database (parking can wait
@@ -746,7 +807,7 @@ impl Time {
 /// Parses `--since` and `--until`: a period ago (a number followed by `m`,
 /// `h`, `d` or `w`) or a local time (`2026-10-12T16:44`, `2026-10-12 16:44`
 /// or `2026-10-12`), so a report can cover the time around a change.
-pub fn parse_time(text: &str) -> Result<Time, String> {
+pub fn parse_time(text: &str) -> std::result::Result<Time, String> {
     parse_period(text)
         .map(Time::Ago)
         .or_else(|_| local_time(text).map(Time::At).ok_or(()))
@@ -810,7 +871,7 @@ fn local_time(text: &str) -> Option<u64> {
 }
 
 /// A number followed by `m`, `h`, `d` or `w`.
-fn parse_period(text: &str) -> Result<Duration, String> {
+fn parse_period(text: &str) -> std::result::Result<Duration, String> {
     let split = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());

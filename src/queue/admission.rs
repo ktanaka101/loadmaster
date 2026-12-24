@@ -125,7 +125,7 @@ impl<'a> Info<'a> {
 /// The rule's decision for one job not running, and if it may start, the
 /// cores it starts with.
 #[derive(Debug, PartialEq)]
-pub(super) struct Decision {
+pub struct Decision {
     pub id: JobId,
     pub admission: Admission,
     pub cores: Option<u32>,
@@ -143,7 +143,7 @@ pub(super) fn decide(jobs: &[Job], at: usize, outside: Option<Outside>) -> Decis
 }
 
 /// The rule for every job that has not started, in line order.
-pub(super) fn explain(jobs: &[Job], outside: Option<Outside>) -> Vec<Decision> {
+pub fn explain(jobs: &[Job], outside: Option<Outside>) -> Vec<Decision> {
     pass(jobs, outside, None, true)
 }
 

@@ -77,7 +77,7 @@ fn missing_program_exits_127() {
         "{}",
         stderr(&output)
     );
-    assert!(sandbox.snapshot().jobs.is_empty(), "the slot was released");
+    assert!(sandbox.status().jobs.is_empty(), "the slot was released");
 }
 
 #[test]

@@ -1,9 +1,41 @@
 //! `loadmaster cancel` and `loadmaster clean`.
 
-use crate::*;
+use std::env;
+use std::fs;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
-pub(crate) fn clean() -> Result<i32> {
-    let (_, queue) = open_queue()?;
+use crate::config::{RepoConfig, Task};
+use crate::error::{Error, Result};
+use crate::process::ProcessId;
+use crate::queue::{self, Canceled, Job, JobId, JobState};
+use crate::report::format_duration;
+use crate::run::POLL_INTERVAL;
+use crate::runner::HELD_ENV;
+use crate::words::{print, say};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Job IDs, as `loadmaster status` shows them
+    #[arg(
+        value_name = "ID",
+        required_unless_present = "here",
+        conflicts_with = "here"
+    )]
+    ids: Vec<JobId>,
+
+    /// Every job started from this checkout, except the one this runs in
+    #[arg(long)]
+    here: bool,
+
+    /// SIGKILL instead of SIGTERM: for a task that does not stop. A running
+    /// task gets it directly, so it has no chance to clean up
+    #[arg(long)]
+    kill: bool,
+}
+
+pub fn clean() -> Result<i32> {
+    let (_, queue) = queue::open()?;
     let reaped = queue.reap()?;
     let mut out = String::new();
     if reaped.is_empty() {
@@ -29,7 +61,7 @@ const CANCEL_HINT_AFTER: Duration = Duration::from_secs(10);
 
 /// The signal a cancel request stands for: the task's stop signal, or
 /// SIGKILL.
-pub(crate) fn cancel_signal(kill: bool, task: &Task) -> i32 {
+pub fn cancel_signal(kill: bool, task: &Task) -> i32 {
     if kill {
         libc::SIGKILL
     } else {
@@ -37,8 +69,8 @@ pub(crate) fn cancel_signal(kill: bool, task: &Task) -> i32 {
     }
 }
 
-pub(crate) fn cancel(args: CancelArgs) -> Result<i32> {
-    let (_, queue) = open_queue()?;
+pub fn run(args: Args) -> Result<i32> {
+    let (_, queue) = queue::open()?;
     // The job this runs in, if any: canceling it would end this command.
     let own = env::var(HELD_ENV)
         .ok()

@@ -29,17 +29,21 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::Write;
+use std::fs::{self, DirBuilder};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::config;
 use crate::error::{Error, Result};
-use crate::history::{self, Outcome, Record};
+use crate::history::{self, Outcome, Record, millis};
 use crate::process::{self, ProcessGroup, ProcessId};
+use crate::words::say;
 
 pub type JobId = i64;
 
@@ -661,6 +665,48 @@ impl Snapshot {
     }
 }
 
+/// The state directory, created if needed, and the queue in it. Not being
+/// allowed to write there, as in an agent's sandbox, is said in so many
+/// words.
+pub fn open() -> Result<(PathBuf, Queue)> {
+    let dir = config::state_dir()?;
+    let not_writable = |detail: String| Error::StateDirNotWritable {
+        dir: dir.clone(),
+        detail,
+    };
+    if let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        return Err(match e.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                not_writable(e.to_string())
+            }
+            _ => Error::io(format!("cannot create {}", dir.display()), e),
+        });
+    }
+    // Made sure of first: SQLite's errors don't say whether the directory is
+    // to blame (its database could be a directory, say), and it opens a
+    // database it may not write for reading without saying so.
+    // A new file each time (an existing one, a link say, is never opened),
+    // which must also be removable.
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let probe = dir.join(format!(".write-test-{}-{nanos}", std::process::id()));
+    let made = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|_| fs::remove_file(&probe));
+    if let Err(e) = made {
+        return Err(not_writable(e.to_string()));
+    }
+    let path = dir.join(QUEUE_DB_FILE);
+    let queue = Queue::open(&path)?;
+    if queue.is_read_only() {
+        return Err(Error::QueueReadOnly { path });
+    }
+    Ok((dir, queue))
+}
+
 pub struct Queue {
     conn: Connection,
     path: PathBuf,
@@ -786,10 +832,7 @@ impl Queue {
             return;
         };
         if let Err(e) = history::append(state_dir, record) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "loadmaster: warning: cannot write the history log: {e}"
-            );
+            say!("loadmaster: warning: cannot write the history log: {e}");
         }
     }
 
@@ -1404,9 +1447,7 @@ impl Drop for Ticket<'_> {
             return;
         }
         if let Err(e) = self.queue.remove(self.id) {
-            // Not eprintln!: it panics if stderr is a closed pipe.
-            let _ = writeln!(
-                std::io::stderr(),
+            say!(
                 "loadmaster: warning: could not release job #{}: {e} \
                  (it will be reclaimed once this process exits)",
                 self.id
@@ -1515,27 +1556,6 @@ fn decide(jobs: &[Job], id: JobId, outside: Option<Outside>) -> Result<Admission
 pub fn would_start(jobs: &[Job]) -> bool {
     jobs.last()
         .is_some_and(|last| decide(jobs, last.id, None).is_ok_and(|a| a == Admission::Admitted))
-}
-
-/// The admission rule for every job that is not running, in line order:
-/// whether it may start and, if not, why. For `loadmaster status`, which
-/// thereby says exactly what the rule decides.
-pub fn explain(jobs: &[Job], outside: Option<Outside>) -> Vec<(JobId, Admission)> {
-    admission::explain(jobs, outside)
-        .into_iter()
-        .map(|d| (d.id, d.admission))
-        .collect()
-}
-
-/// [`explain`], with the cores each job that may start starts with.
-pub fn explain_with_cores(
-    jobs: &[Job],
-    outside: Option<Outside>,
-) -> Vec<(JobId, Admission, Option<u32>)> {
-    admission::explain(jobs, outside)
-        .into_iter()
-        .map(|d| (d.id, d.admission, d.cores))
-        .collect()
 }
 
 fn reap(tx: &Transaction) -> Result<Vec<Job>> {
@@ -1767,17 +1787,14 @@ fn unix_ms(t: SystemTime) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn millis(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
 fn from_unix_ms(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
 mod admission;
 mod other_queues;
-pub use other_queues::{OtherJobs, OtherQueue, jobs_in_other_queues};
+pub use admission::{Decision, explain};
+pub use other_queues::{OtherQueue, jobs_in_other_queues, other_queues};
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,25 @@
 //! `loadmaster held`, and the check of a holder that nested runs share.
 
-use crate::*;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::config::RepoConfig;
+use crate::error::{Error, Result};
+use crate::queue::{self, Job, JobId, JobState, Queue};
+use crate::runner::HELD_ENV;
+use crate::words::say;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Also require the job to use this resource; can be repeated
+    #[arg(long = "uses", value_name = "RESOURCE")]
+    uses: Vec<String>,
+}
+
+/// `loadmaster held`: this process is not inside a job of this checkout.
+const EXIT_NOT_HELD: i32 = 1;
 
 /// Whether this process runs inside a job started from this checkout: the
 /// check made for nested runs, plus the checkout. Silent when it does, so a
@@ -8,7 +27,7 @@ use crate::*;
 /// answer is the script's to act on, and the job's own run says why only if
 /// the job fails (see [`take_refusals`]); outside one, the agent that ran the
 /// script reads why, and what to run instead.
-pub(crate) fn held(args: HeldArgs) -> Result<i32> {
+pub fn run(args: Args) -> Result<i32> {
     let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
     let checkout = RepoConfig::locate(&cwd)?;
     let asked = std::iter::once("loadmaster held".to_owned())
@@ -16,7 +35,7 @@ pub(crate) fn held(args: HeldArgs) -> Result<i32> {
         .collect::<Vec<_>>()
         .join(" ");
     let not_held = |reason: String| -> Result<i32> {
-        let (state_dir, queue) = open_queue()?;
+        let (state_dir, queue) = queue::open()?;
         if let Some(job) = enclosing_job(&queue)? {
             record_refusal(&state_dir, &job, &format!("`{asked}` refused: {reason}"));
             return Ok(EXIT_NOT_HELD);
@@ -52,8 +71,8 @@ pub(crate) fn held(args: HeldArgs) -> Result<i32> {
 /// The job that `value` (a LOADMASTER_HELD) names, if it is running and was
 /// started from the checkout of `config`, this checkout's .loadmaster.toml;
 /// otherwise why not. Both `held` and nested runs check this.
-pub(crate) fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job, String>> {
-    let (_, queue) = open_queue()?;
+pub fn holder_here(value: &str, config: &Path) -> Result<std::result::Result<Job, String>> {
+    let (_, queue) = queue::open()?;
     let job = match value.trim().parse::<JobId>() {
         Ok(id) => queue.holder(id)?,
         Err(_) => None,
@@ -117,7 +136,7 @@ fn record_refusal(state_dir: &Path, job: &Job, line: &str) {
 
 /// The refusals of `loadmaster held` inside job `job`, removed from where
 /// they were kept.
-pub(crate) fn take_refusals(state_dir: &Path, job: JobId) -> Vec<String> {
+pub fn take_refusals(state_dir: &Path, job: JobId) -> Vec<String> {
     let file = refusals_file(state_dir, job);
     let lines = fs::read_to_string(&file).unwrap_or_default();
     let _ = fs::remove_file(&file);

@@ -65,6 +65,47 @@ pub fn jobs_in_other_queues(dir: &Path) -> Vec<OtherQueue> {
         .collect()
 }
 
+/// The jobs that run in the queues of other loadmaster versions, which this
+/// one does not count, if any.
+pub fn other_queues(state_dir: &Path) -> Option<String> {
+    let others = jobs_in_other_queues(state_dir);
+    if others.is_empty() {
+        return None;
+    }
+    let count: usize = others
+        .iter()
+        .filter_map(|other| Some(other.jobs.as_ref()?.count()))
+        .sum();
+    let list: Vec<String> = others
+        .iter()
+        .map(|other| {
+            let Some(jobs) = &other.jobs else {
+                return format!("{}: could not be read, so it may hold some", other.file);
+            };
+            let named = |what: &str, tasks: &[String]| {
+                (!tasks.is_empty()).then(|| {
+                    let tasks: Vec<String> = tasks.iter().map(|t| format!("`{t}`")).collect();
+                    format!("{what} {}", tasks.join(", "))
+                })
+            };
+            let parts: Vec<String> = [
+                named("running", &jobs.running),
+                named("waiting", &jobs.waiting),
+                named("parked (may resume)", &jobs.parked),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            format!("{}: {}", other.file, parts.join(", "))
+        })
+        .collect();
+    Some(format!(
+        "{count} job(s) in the queue of another loadmaster version, which this one does not \
+         count ({})",
+        list.join("; ")
+    ))
+}
+
 /// Whether `name` is that of a queue of some layout: `queue-v<N>.db`.
 fn is_queue_file(name: &str) -> bool {
     name.strip_prefix("queue-v")

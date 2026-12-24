@@ -7,7 +7,6 @@ mod common;
 use std::os::unix::process::ExitStatusExt;
 
 use common::*;
-use loadmaster::queue::JobState;
 
 fn sandbox() -> Sandbox {
     // Build the config in two steps: hold_script needs the sandbox's paths.
@@ -28,17 +27,15 @@ fn killing_loadmaster_keeps_the_slot_while_the_task_runs() {
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
+    let group = sandbox.wait_for_group("hold");
 
     signal(holder.id(), libc::SIGKILL);
     wait(&mut holder);
 
     // Criterion 8: the task is still running, so its slot stays taken.
-    let snapshot = sandbox.snapshot();
-    assert!(snapshot.reaped.is_empty());
-    assert_eq!(snapshot.used(), 4);
+    let snapshot = sandbox.status();
+    assert_eq!(snapshot.reclaimed, 0);
+    assert_eq!(snapshot.cores_in_use, 4);
     assert!(snapshot.jobs[0].is_orphaned());
     let status = sandbox.run(&["status"]);
     assert!(
@@ -55,9 +52,8 @@ fn killing_loadmaster_keeps_the_slot_while_the_task_runs() {
 
     // Criterion 3: once the task's process group exits, the next state update
     // reclaims the slot.
-    let child = snapshot.jobs[0].child.unwrap();
     sandbox.release("hold");
-    wait_until("the orphaned task to exit", || !child.is_alive());
+    wait_for_group_to_end(group);
     let status = sandbox.run(&["status"]);
     assert!(
         stdout(&status).contains("): 0 in use\n"),
@@ -78,15 +74,12 @@ fn killing_loadmaster_keeps_the_slot_while_the_task_runs() {
 fn killing_loadmaster_and_its_task_frees_the_slot_on_the_next_update() {
     let sandbox = sandbox();
     let mut holder = sandbox.spawn(&["run", "hold"]);
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
-    let child = sandbox.job("hold").unwrap().child.unwrap();
+    let group = sandbox.wait_for_group("hold");
 
     signal(holder.id(), libc::SIGKILL);
-    child.signal(libc::SIGKILL).unwrap();
+    signal_group(group, libc::SIGKILL);
     wait(&mut holder);
-    wait_until("the task to die", || !child.is_alive());
+    wait_for_group_to_end(group);
 
     // `clean` is the first state update after the kill.
     let clean = sandbox.run(&["clean"]);
@@ -105,19 +98,14 @@ fn killed_waiting_job_leaves_the_line() {
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "small"]);
-    wait_until("the small job to wait", || {
-        sandbox
-            .job("small")
-            .is_some_and(|j| j.state == JobState::Waiting)
-    });
+    sandbox.wait_for_state("small", "waiting");
 
     signal(waiter.id(), libc::SIGKILL);
     wait(&mut waiter);
 
     // Criterion 9: the next state update removes it.
-    let snapshot = sandbox.snapshot();
-    assert_eq!(snapshot.reaped.len(), 1);
-    assert_eq!(snapshot.reaped[0].task, "small");
+    let snapshot = sandbox.status();
+    assert_eq!(snapshot.reclaimed, 1);
     assert!(snapshot.jobs.iter().all(|j| j.task != "small"));
 
     sandbox.release("hold");
@@ -139,8 +127,8 @@ fn sigterm_or_sigint_while_waiting_leaves_the_line() {
         assert_eq!(status.code(), Some(code), "signal {sig}");
 
         // It removed itself; nothing was left for the reaper.
-        let snapshot = sandbox.snapshot();
-        assert!(snapshot.reaped.is_empty());
+        let snapshot = sandbox.status();
+        assert_eq!(snapshot.reclaimed, 0);
         assert!(snapshot.jobs.iter().all(|j| j.task != "small"));
 
         sandbox.release("hold");
@@ -179,12 +167,9 @@ fn sigterm_while_running_is_forwarded_to_the_task_group() {
     // loadmaster waited for the task and returned the task's own exit code.
     assert_eq!(status.code(), Some(42));
     assert!(read_log().contains("got-term"));
-    let snapshot = sandbox.snapshot();
+    let snapshot = sandbox.status();
     assert!(snapshot.jobs.is_empty());
-    assert!(
-        snapshot.reaped.is_empty(),
-        "the slot was released, not reaped"
-    );
+    assert_eq!(snapshot.reclaimed, 0, "the slot was released, not reaped");
 }
 
 #[test]
@@ -216,13 +201,13 @@ fn slot_stays_taken_while_processes_the_task_left_behind_run() {
         stderr(&output)
     );
     wait_until("the background job to start", || sandbox.started("left"));
-    let snapshot = sandbox.snapshot();
-    assert_eq!(snapshot.used(), 4);
+    let snapshot = sandbox.status();
+    assert_eq!(snapshot.cores_in_use, 4);
     assert!(snapshot.jobs[0].is_orphaned());
-    let child = snapshot.jobs[0].child.unwrap();
+    let pgid = snapshot.jobs[0].pgid.unwrap();
     // Named, here and in `status`, which tells the job from one whose
     // loadmaster is gone.
-    let group = format!("process group {}: ", child.pgid);
+    let group = format!("process group {pgid}: ");
     assert!(
         stderr(&output).contains(&format!("in its process group ({group}")),
         "{}",
@@ -238,8 +223,8 @@ fn slot_stays_taken_while_processes_the_task_left_behind_run() {
     );
 
     sandbox.release("left");
-    wait_until("the background job to exit", || !child.is_alive());
-    assert_eq!(sandbox.snapshot().used(), 0);
+    wait_for_group_to_end(pgid);
+    assert_eq!(sandbox.status().cores_in_use, 0);
     assert!(sandbox.run(&["run", "quick"]).status.success());
 }
 
@@ -262,14 +247,12 @@ fn ignored_signals_stay_ignored() {
     }
     let mut runner = cmd.spawn().unwrap();
     wait_until("the task to start", || sandbox.started("hold"));
-    wait_until("the child group to be recorded", || {
-        sandbox.job("hold").is_some_and(|j| j.child.is_some())
-    });
+    let group = sandbox.wait_for_group("hold");
 
     signal(runner.id(), libc::SIGHUP);
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(runner.try_wait().unwrap().is_none(), "loadmaster died");
-    assert!(sandbox.job("hold").unwrap().child.unwrap().is_alive());
+    assert!(signal_group(group, 0), "the task died");
 
     sandbox.release("hold");
     assert!(wait(&mut runner).success());

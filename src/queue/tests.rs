@@ -1572,7 +1572,7 @@ fn assert_explained(jobs: &[Job], outside: Option<Outside>) {
         explained.len(),
         jobs.iter().filter(|j| j.state != Running).count()
     );
-    for (id, admission) in explained {
+    for Decision { id, admission, .. } in explained {
         let job = jobs.iter().find(|j| j.id == id).unwrap();
         assert_eq!(admission, decide(jobs, id, outside).unwrap());
         match admission {
@@ -1927,7 +1927,7 @@ fn jobs_of_other_layouts_are_found_by_the_columns_every_layout_keeps() {
         [
             OtherQueue {
                 file: "queue-v2.db".to_owned(),
-                jobs: Some(OtherJobs {
+                jobs: Some(other_queues::OtherJobs {
                     running: tasks(&["e2e", "orphaned", "e2e"]),
                     waiting: tasks(&["waits"]),
                     parked: tasks(&["kept"]),
@@ -2086,7 +2086,7 @@ fn one_start_stands_for_its_kind() {
             cores: 14,
         });
         assert_eq!(
-            super::admission::explain(&jobs, outside),
+            explain(&jobs, outside),
             super::admission::explain_every_start(&jobs, outside),
             "round {round}: {jobs:#?}"
         );
@@ -2096,7 +2096,7 @@ fn one_start_stands_for_its_kind() {
 
 /// `explain` and `decide` agree on every job not started.
 fn assert_explained_agrees(jobs: &[Job], outside: Option<Outside>) {
-    for (id, admission) in explain(jobs, outside) {
+    for Decision { id, admission, .. } in explain(jobs, outside) {
         assert_eq!(admission, decide(jobs, id, outside).unwrap(), "job {id}");
     }
 }

@@ -8,14 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use loadmaster::config::MachineConfig;
-use loadmaster::process;
-use loadmaster::queue::{
-    Admission, Cause, Job, JobId, JobRef, JobState, Need, OtherQueue, Outside, Shortage, Snapshot,
-    Use, Wait,
+use crate::config::MachineConfig;
+use crate::process;
+use crate::queue::{
+    Admission, Cause, Decision, Job, JobId, JobRef, JobState, Need, OtherQueue, Outside, Shortage,
+    Snapshot, Use, Wait,
 };
-use loadmaster::report::Check;
-use loadmaster::usual::Usual;
+use crate::report::Check;
+use crate::usual::Usual;
 
 /// The version of the format, in its `format` field.
 const FORMAT: u32 = 2;
@@ -32,7 +32,7 @@ pub struct Status<'a> {
     pub others: &'a [OtherQueue],
     /// The admission rule's decision for every job not running, with the
     /// cores a job that may start starts with.
-    pub explained: &'a [(JobId, Admission, Option<u32>)],
+    pub explained: &'a [Decision],
     /// The jobs of 0.12 to 0.14 left in a queue that is moving to this
     /// version's admission protocol, if it is.
     pub moving: Option<usize>,
@@ -54,8 +54,7 @@ pub fn status(status: &Status) -> Value {
             let decision = status
                 .explained
                 .iter()
-                .find(|(id, _, _)| *id == job.id)
-                .map(|(_, admission, cores)| (admission, *cores));
+                .find(|decision| decision.id == job.id);
             let mut value = job_value(job, decision);
             value["same_checkout"] = json!(status.here == Some(job.checkout.as_path()));
             value["usual_run"] = status.usual.of_job(job).map_or(Value::Null, |usual| {
@@ -99,7 +98,7 @@ pub fn status(status: &Status) -> Value {
         "recent": status.recent.iter().map(|check| json!({
             "id": check.job,
             "task": check.task,
-            "result": crate::cli::status::result_code(check.result),
+            "result": crate::status::result_code(check.result),
             "exit_code": check.exit_code,
             "run_ms": check.run_ms,
             "wait_ms": check.wait_ms,
@@ -231,8 +230,8 @@ fn unix_ms(t: SystemTime) -> Option<u64> {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn job_value(job: &Job, decision: Option<(&Admission, Option<u32>)>) -> Value {
-    let (state, since) = crate::cli::status::shown_state(job);
+fn job_value(job: &Job, decision: Option<&Decision>) -> Value {
+    let (state, since) = crate::status::shown_state(job);
     let processes: Option<Vec<Value>> =
         (state == "lingering")
             .then_some(job.child)
@@ -270,10 +269,10 @@ fn job_value(job: &Job, decision: Option<(&Admission, Option<u32>)>) -> Value {
         "adapts_to_outside_cpu": job.adapt_cpu,
         "measure_only": job.measure_only,
         "processes": processes,
-        "wait": decision.map(|(admission, cores)| match admission {
+        "wait": decision.map(|decision| match &decision.admission {
             Admission::Admitted => json!({
                 "starts_now": true,
-                "cores": cores,
+                "cores": decision.cores,
                 "ahead": null,
                 "for": [],
                 "text": "about to start",

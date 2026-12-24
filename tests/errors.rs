@@ -51,7 +51,7 @@ fn unknown_task_lists_available_tasks() {
             "\nloadmaster: next: run `loadmaster run lint`\n",
         ],
     );
-    assert_eq!(sandbox.snapshot().jobs.len(), 1, "nothing was queued");
+    assert_eq!(sandbox.status().jobs.len(), 1, "nothing was queued");
     sandbox.release("hold");
     wait(&mut holder);
 }
@@ -144,7 +144,7 @@ fn a_machine_config_named_explicitly_must_exist() {
         "{}",
         stderr(&output)
     );
-    assert!(sandbox.snapshot().jobs.is_empty(), "nothing was queued");
+    assert!(sandbox.status().jobs.is_empty(), "nothing was queued");
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn a_state_directory_it_may_not_write_is_named() {
 #[test]
 fn a_broken_queue_is_not_blamed_on_permissions() {
     let sandbox = Sandbox::new(4, &task("lint", 1, &["true"]));
-    std::fs::create_dir(sandbox.state.join(loadmaster::queue::QUEUE_DB_FILE)).unwrap();
+    std::fs::create_dir(sandbox.state.join("queue-v4.db")).unwrap();
     let output = sandbox.run(&["status"]);
     assert_eq!(output.status.code(), Some(125));
     let err = stderr(&output);

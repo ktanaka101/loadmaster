@@ -4,10 +4,17 @@
 //! there is no config, or a broken one: a guide that needed a working
 //! setup could not say how to fix one.
 
-use crate::*;
-use loadmaster::usual::{Setting, Usual};
+use std::env;
+use std::fs;
+use std::path::Path;
 
-pub(crate) fn guide() -> Result<i32> {
+use crate::config::{self, MachineConfig, RepoConfig};
+use crate::error::{Error, Result};
+use crate::report::format_duration;
+use crate::usual::{Setting, Usual};
+use crate::words::{print, tilde};
+
+pub fn run() -> Result<i32> {
     let cwd = env::current_dir().map_err(|e| Error::io("cannot read the current directory", e))?;
     let mut out = format!(
         "loadmaster {}: how AI agents run checks on this machine. Read it once per session, and \

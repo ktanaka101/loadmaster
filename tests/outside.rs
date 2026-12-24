@@ -37,7 +37,7 @@ impl Drop for Burners {
 
 #[test]
 fn jobs_start_with_fewer_cores_while_cpu_is_busy_outside_the_queue() {
-    let cores = loadmaster::process::online_cpus().unwrap() as u32;
+    let cores = std::thread::available_parallelism().unwrap().get() as u32;
     // The machine must be one this test can keep busy, with a core to spare
     // below the weight.
     let usable = std::thread::available_parallelism().unwrap().get() as u32;
@@ -128,7 +128,7 @@ fn jobs_start_with_fewer_cores_while_cpu_is_busy_outside_the_queue() {
             .contains("`fail` waits for the CPU outside the queue before getting in line")
     });
     std::thread::sleep(Duration::from_secs(1));
-    assert!(sandbox.snapshot().jobs.is_empty());
+    assert!(sandbox.status().jobs.is_empty());
     assert!(!sandbox.read("rerun.err").contains("started"));
     drop(burners);
     assert_eq!(wait(&mut rerun).code(), Some(1));
