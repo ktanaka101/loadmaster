@@ -77,7 +77,7 @@ pub struct Record {
     /// The task was asked to stop before it exited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
-    /// The cores it started with, if fewer than its weight.
+    /// The cores it started with; without it, its weight.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub granted: Option<u32>,
     /// Its `min_weight`, if fewer than its weight.
@@ -137,7 +137,7 @@ impl Record {
             workload: crate::config::workload(&job.checkout),
             args: job.args.clone(),
             queued_at: job.enqueued_at,
-            granted: job.granted.filter(|&granted| granted < job.weight),
+            granted: job.granted,
             min_weight: Some(job.min_weight).filter(|&least| least < job.weight),
             uses: job
                 .uses

@@ -357,12 +357,8 @@ impl Run<'_> {
             // One that fails, as when the database is busy, is made again soon.
             if polls.is_multiple_of(10)
                 && let Ok(Some(kill)) = ticket.cancel_requested()
-                && (kill || !task.stop_sent)
             {
-                say!(
-                    "{who} was canceled with `loadmaster cancel`; sending it {}",
-                    runner::signal_name(self.job.signal_to_stop(kill))
-                );
+                say!("{who} was canceled with `loadmaster cancel`");
                 task.pass_on(if kill { libc::SIGKILL } else { libc::SIGTERM });
             }
             thread::sleep(Duration::from_millis(20));
@@ -463,5 +459,20 @@ pub fn cannot_run(program: &str, why: &io::Error) -> i32 {
         EXIT_NOT_FOUND
     } else {
         EXIT_CANNOT_EXECUTE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_says_that_it_waits_at_once_and_every_four_minutes() {
+        let mut line = Line::default();
+        assert!(line.is_due());
+        assert!(!line.is_due());
+        let four_minutes_ago = |last: Instant| last.checked_sub(Duration::from_secs(240));
+        line.0 = line.0.and_then(four_minutes_ago);
+        assert!(line.is_due());
     }
 }

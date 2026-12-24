@@ -261,7 +261,7 @@ fn rows(out: &str) -> Vec<&str> {
 }
 
 #[test]
-fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
+fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead() {
     let sandbox = Sandbox::new(4, &sh_task("unit", 2, "true"));
     let other = checkout(
         &sandbox,
@@ -284,10 +284,7 @@ fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
     // waits for, by name.
     let out = stdout(&sandbox.run(&["status"]));
     assert!(
-        out.contains(
-            "\njobs of this checkout, in line order, with the jobs ahead of them or in their \
-             way:\n"
-        ),
+        out.contains("\njobs of this checkout and those ahead of them, in line order:\n"),
         "{out}"
     );
     let shown = rows(&out);
@@ -370,7 +367,7 @@ fn status_in_a_checkout_shows_its_jobs_and_the_jobs_ahead_or_in_their_way() {
 }
 
 #[test]
-fn a_job_ahead_that_has_not_started_is_shown_when_it_is_in_the_way() {
+fn a_job_ahead_that_has_not_started_is_named_when_it_is_in_the_way() {
     let sandbox = Sandbox::new(4, &sh_task("unit", 2, "true"));
     let other = checkout(
         &sandbox,
@@ -387,21 +384,16 @@ fn a_job_ahead_that_has_not_started_is_shown_when_it_is_in_the_way() {
 
     let out = stdout(&sandbox.run(&["status"]));
     let shown = rows(&out);
-    assert_eq!(shown.len(), 2, "{out}");
-    assert!(shown[1].starts_with("#3 waiting `unit`"), "{out}");
-    assert!(shown[1].contains("when #2 `whole` starts"), "{out}");
+    assert_eq!(shown.len(), 3, "{out}");
+    assert!(shown[2].starts_with("#3 waiting `unit`"), "{out}");
+    assert!(shown[2].contains("when #2 `whole` starts"), "{out}");
     // Another checkout's job is shown for what it is, not why it waits.
     assert!(
-        shown[0].starts_with("#2 waiting `whole` (weight 4), for "),
+        shown[1].starts_with("#2 waiting `whole` (weight 4), for "),
         "{out}"
     );
     assert!(
-        shown[0].ends_with(&format!(", from {}", other.display())),
-        "{out}"
-    );
-    // The job `whole` waits for is in nobody's way of this checkout's.
-    assert!(
-        out.contains("not listed: 1 job of other checkouts (1 running) "),
+        shown[1].ends_with(&format!(", from {}", other.display())),
         "{out}"
     );
 

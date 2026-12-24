@@ -80,24 +80,6 @@ impl From<&Job> for JobRef {
 }
 
 impl Wait {
-    pub fn jobs(&self) -> BTreeSet<JobId> {
-        self.short
-            .iter()
-            .flat_map(|short| {
-                let named = match &short.cause {
-                    Cause::InUse { held_by, .. } => held_by.iter().collect(),
-                    Cause::BesideStart { start, beside } => {
-                        let mut named = vec![start];
-                        named.extend(beside.iter().flatten());
-                        named
-                    }
-                };
-                named.into_iter().chain(&short.limit_set_by)
-            })
-            .map(|job| job.id)
-            .collect()
-    }
-
     pub fn holders(&self) -> BTreeSet<JobId> {
         self.short
             .iter()

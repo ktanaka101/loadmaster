@@ -184,7 +184,7 @@ impl Job {
             min_weight: task
                 .min_weight
                 .map_or(weight, |least| weight.min(least.get())),
-            checkout: repo.checkout(),
+            checkout: repo.dir().to_owned(),
             capacity: machine.capacity,
             measure_only: machine.measure_only,
             adapt_cpu: machine.adapt_to_outside_cpu,

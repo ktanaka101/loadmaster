@@ -111,7 +111,9 @@ pub fn run(args: Args) -> Result<i32> {
             break;
         }
         for job in &left {
-            keep_stopping(&queue, job, args.kill)?;
+            // Its loadmaster may have given up or died before it did as asked.
+            queue.stop(job.id, args.kill)?;
+            continue_loadmaster(job)?;
         }
         if !hinted && since.elapsed() >= HINT_AFTER {
             hinted = true;
@@ -142,12 +144,9 @@ fn log(queue: &Queue, job: &Job) {
     });
 }
 
-/// Does what the job's loadmaster cannot do itself: it may have given up, died or
-/// been stopped with Ctrl-Z since.
-fn keep_stopping(queue: &Queue, job: &Job, kill: bool) -> Result<()> {
-    if job.state == JobState::Parked || job.is_orphaned() {
-        queue.stop(job.id, kill)?;
-    } else if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
+/// Stopped with Ctrl-Z, it would never do as asked.
+fn continue_loadmaster(job: &Job) -> Result<()> {
+    if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
         && let Err(e) = owner.signal(libc::SIGCONT)
         && owner.is_stopped()
     {

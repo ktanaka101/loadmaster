@@ -82,7 +82,7 @@ fn holder<'a>(jobs: &'a [Job], held: &str, here: &Path) -> Result<&'a Job, Strin
 pub fn run_nested(held: &str, repo: &RepoConfig, task: &Task, args: &[String]) -> Result<i32> {
     let (_, queue) = queue::open()?;
     let jobs = queue.snapshot()?.jobs;
-    let holder = holder(&jobs, held, &repo.checkout()).map_err(|reason| {
+    let holder = holder(&jobs, held, repo.dir()).map_err(|reason| {
         anyhow!(
             "{reason}\n`loadmaster run` was started with {HELD_ENV} set, so it would run in that \
              job's slot; unset {HELD_ENV} if it leaked into this environment"
@@ -146,14 +146,13 @@ fn does_not_fit(task: &Task, holder: &Job) -> Option<String> {
     None
 }
 
-/// The job whose process group this process is in, if its loadmaster is there to
-/// say a refusal at its end. The script that asked may handle one, as a test of
-/// it does, so it is said only if the job fails.
+/// The job whose process group this process is in. Its loadmaster says a refusal at
+/// its end, and only if it fails: the script that asked may handle one, as a test
+/// of it does.
 fn enclosing_job(jobs: &[Job]) -> Option<&Job> {
     // SAFETY: getpgrp has no preconditions and cannot fail.
     let group = unsafe { libc::getpgrp() }.cast_unsigned();
     jobs.iter()
-        .filter(|job| job.state == JobState::Running && !job.is_orphaned())
         .find(|job| job.child.is_some_and(|child| child.pgid == group))
 }
 

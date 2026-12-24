@@ -1,8 +1,7 @@
 //! `loadmaster status`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -12,14 +11,14 @@ use crate::cpu;
 use crate::history::{CheckResult, Record};
 use crate::json::{Cpu, Ended, FORMAT, JobStatus, Resource, State, Status};
 use crate::process::describe_group;
-use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL, PROTOCOL, Snapshot};
+use crate::queue::{self, Admission, Job, JobState, PARK_TTL, PROTOCOL, Snapshot};
 use crate::time::{self, format_ms, format_since};
 use crate::usual::Usual;
 use crate::words::{count, format_ahead, print, tilde};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// List every job, not only this checkout's and the jobs in their way
+    /// List every job, not only this checkout's and those ahead of them
     #[arg(long)]
     all: bool,
     /// Print it as JSON, for tools; it lists every job. Later versions may add
@@ -67,7 +66,7 @@ impl Status {
             cores_in_use: queue::cores_in_use(&jobs),
             cpu: outside.map(|outside| Cpu::of(outside, machine.capacity)),
             load_average: cpu::load_average(),
-            resources: resources(&jobs, &machine),
+            resources: resources(&jobs),
             reclaimed: reaped.len(),
             recent: here.map_or_else(Vec::new, |here| ended_lately(&usual.0, here, &jobs)),
             jobs: jobs
@@ -112,12 +111,6 @@ impl Status {
             out += "measure-only: jobs start at once and are only recorded (see `loadmaster \
                     report`)\n";
         }
-        if self.reclaimed > 0 {
-            out += &format!(
-                "reclaimed {} whose processes were gone\n",
-                count(self.reclaimed, "job")
-            );
-        }
         out += &if self.jobs.is_empty() {
             "no jobs\n".to_owned()
         } else if all {
@@ -134,64 +127,39 @@ impl Status {
     }
 
     fn lines_here(&self) -> String {
-        let concerns_us = self.concerning_this_checkout();
-        let (shown, rest): (Vec<&JobStatus>, Vec<&JobStatus>) = self
-            .jobs
-            .iter()
-            .partition(|job| concerns_us.contains(&job.judged.id));
+        let last = self.jobs.iter().rposition(|job| job.same_checkout);
+        let (shown, rest) = self.jobs.split_at(last.map_or(0, |last| last + 1));
         let others = format!(
             "{} of other checkouts ({})",
             count(rest.len(), "job"),
-            count_by_state(&rest)
+            count_by_state(rest)
         );
         if shown.is_empty() {
             return format!(
                 "\nno jobs of this checkout; {others}: `loadmaster status --all` lists them\n"
             );
         }
-        let mut out = "\njobs of this checkout, in line order, with the jobs ahead of them or in \
-                       their way:\n"
-            .to_owned();
+        let mut out =
+            "\njobs of this checkout and those ahead of them, in line order:\n".to_owned();
         out.extend(shown.iter().map(|job| job.line(job.same_checkout)));
         if !rest.is_empty() {
             out += &format!(
-                "not listed: {others} that none of these waits for; `loadmaster status --all` \
-                 lists every job\n"
+                "not listed: {others} that got in line later; `loadmaster status --all` lists \
+                 every job\n"
             );
         }
         out
     }
-
-    fn concerning_this_checkout(&self) -> BTreeSet<JobId> {
-        let mut ids = BTreeSet::new();
-        for (at, job) in self.jobs.iter().enumerate() {
-            if !job.same_checkout {
-                continue;
-            }
-            ids.insert(job.judged.id);
-            if let (State::Waiting, Some(Admission::Waiting(wait))) = (job.judged.state, &job.wait)
-            {
-                let ahead = self.jobs[..at].iter().filter(|job| job.wait.is_some());
-                ids.extend(ahead.map(|job| job.judged.id));
-                ids.extend(wait.jobs());
-            }
-        }
-        ids
-    }
 }
 
-fn resources(jobs: &[Job], machine: &MachineConfig) -> Vec<Resource> {
+fn resources(jobs: &[Job]) -> Vec<Resource> {
     let mut resources: BTreeMap<&str, Resource> = BTreeMap::new();
     for job in jobs {
         for used in &job.uses {
             let resource = resources.entry(&used.name).or_insert_with(|| Resource {
                 name: used.name.clone(),
                 in_use: 0,
-                capacity: machine
-                    .resources
-                    .get(&used.name)
-                    .copied()
-                    .map(NonZeroU32::get),
+                capacity: None,
             });
             resource.capacity = resource.capacity.or(used.capacity);
             if job.state == JobState::Running {
@@ -222,7 +190,7 @@ fn ended_lately(checks: &[Record], here: &Path, jobs: &[Job]) -> Vec<Ended> {
     ended
 }
 
-fn count_by_state(jobs: &[&JobStatus]) -> String {
+fn count_by_state(jobs: &[JobStatus]) -> String {
     let mut counts: BTreeMap<State, usize> = BTreeMap::new();
     for job in jobs {
         *counts.entry(job.judged.state).or_default() += 1;
@@ -257,10 +225,10 @@ impl JobStatus {
         if let Some(usual) = self.usual_run.filter(|_| job.cores.is_some()) {
             line += &format!(" (usually {})", format_ms(usual.median_ms));
         }
-        line += &match (self.same_checkout, self.dir == job.checkout) {
-            (true, true) => ", from this checkout".to_owned(),
-            (true, false) => format!(", from {} (this checkout)", tilde(self.dir.as_ref())),
-            (false, _) => format!(", from {}", tilde(self.dir.as_ref())),
+        line += &if self.same_checkout && self.dir == job.checkout {
+            ", from this checkout".to_owned()
+        } else {
+            format!(", from {}", tilde(self.dir.as_ref()))
         };
         if let Some(why) = self.why().filter(|_| says_why) {
             line += &format!(": {why}");
@@ -286,9 +254,6 @@ impl JobStatus {
                  there",
                 format_ms((self.parked_at_ms? + PARK_TTL).saturating_sub(time::now()))
             ),
-            (State::Waiting, Some(Admission::Admitted { cores })) if *cores < job.weight => {
-                format!("about to start, with {cores} of its {} cores", job.weight)
-            }
             (State::Waiting, Some(Admission::Waiting(wait))) => {
                 format!("{}; waits for {wait}", format_ahead(wait.ahead))
             }

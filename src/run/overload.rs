@@ -63,7 +63,10 @@ impl Run<'_> {
 
     /// Returns the exit code to end with, if it is not to get in line.
     pub(super) fn wait_out_overload(&self) -> Result<Option<i32>> {
-        let Some(share) = self.last_overloaded().filter(|_| self.adapts()) else {
+        if !self.adapts() {
+            return Ok(None);
+        }
+        let Some(share) = self.last_overloaded() else {
             return Ok(None);
         };
         // A place that is kept could expire meanwhile.
@@ -127,5 +130,47 @@ impl Run<'_> {
             .iter()
             .rfind(|run| run.task == self.job.task && run.checkout == checkout)?;
         overloaded(last).filter(|_| time::now().saturating_sub(last.ended_at()) <= RECENT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failure_that_took_a_while_on_a_saturated_machine_counts() {
+        let cores = f64::from(cpu::cores().unwrap());
+        let failed = || Record {
+            ok: Some(false),
+            run_ms: Some(3_000),
+            machine_busy: Some(0.95 * cores),
+            ..Record::default()
+        };
+        let killed = Record {
+            ok: None,
+            signal: Some(libc::SIGKILL),
+            ..failed()
+        };
+        assert!(overloaded(&failed()).is_some() && overloaded(&killed).is_some());
+        for other in [
+            Record {
+                ok: Some(true),
+                ..failed()
+            },
+            Record {
+                stopped: true,
+                ..failed()
+            },
+            Record {
+                run_ms: Some(2_999),
+                ..failed()
+            },
+            Record {
+                machine_busy: Some(0.94 * cores),
+                ..failed()
+            },
+        ] {
+            assert_eq!(overloaded(&other), None, "{other:?}");
+        }
     }
 }

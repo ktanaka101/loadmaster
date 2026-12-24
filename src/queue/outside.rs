@@ -80,8 +80,7 @@ impl Queue {
         let tx = self.begin()?;
         tx.execute(
             "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET at = ?1, cores = ?2, outside = ?3
-             WHERE cpu.at < ?1",
+             ON CONFLICT (id) DO UPDATE SET at = ?1, cores = ?2, outside = ?3",
             params![time::now(), cores, busy],
         )?;
         tx.commit()?;
@@ -113,7 +112,7 @@ fn smoothed(now: Option<f64>, recent: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::fixture;
+    use super::super::tests::{fixture, job};
     use super::*;
 
     #[test]
@@ -128,32 +127,47 @@ mod tests {
     }
 
     #[test]
-    fn a_measurement_stands_for_a_while_and_a_later_one_stays() {
+    fn a_measurement_stands_for_a_while_and_is_then_averaged_with_the_next() {
         let queue = &fixture().queue;
-        let stored = |at: u64| {
+        // More than any machine has.
+        const BUSY: f64 = 1e6;
+        let busy_after = |at: u64| {
             queue
                 .conn
                 .execute(
-                    "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, 14, 3.0)
-                     ON CONFLICT (id) DO UPDATE SET at = ?1",
-                    [at],
+                    "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, 14, ?2)
+                     ON CONFLICT (id) DO UPDATE SET at = ?1, outside = ?2",
+                    params![at, BUSY],
                 )
                 .unwrap();
-            let from = std::time::Instant::now();
-            let outside = queue.outside(&[]).unwrap().unwrap();
-            (outside.busy, from.elapsed() >= SAMPLE)
+            queue.outside(&[]).unwrap().unwrap().busy
         };
-        assert_eq!(stored(time::now() - 1_000), (3.0, false));
-        assert!(stored(time::now() - 5_000).1);
-        let to_come = time::now() + 60_000;
-        assert!(stored(to_come).1);
-        assert_eq!(queue.last_measured().unwrap().unwrap().0, to_come);
+        assert_eq!(busy_after(time::now() - 1_000), BUSY);
+        let average = busy_after(time::now() - 5_000);
+        assert!((BUSY / 2.0..BUSY).contains(&average), "{average}");
+        for at in [time::now() - 60_000, time::now() + 60_000] {
+            let anew = busy_after(at);
+            assert!(anew < BUSY / 2.0, "{anew}");
+            assert_eq!(queue.outside(&[]).unwrap().unwrap().busy, anew);
+        }
     }
 
     #[test]
-    fn a_measurement_is_averaged_with_a_recent_one() {
-        assert_eq!(smoothed(Some(8.0), Some(2.0)), Some(5.0));
-        assert_eq!(smoothed(None, Some(2.0)), Some(2.0));
-        assert_eq!(smoothed(Some(8.0), None), Some(8.0));
+    fn what_running_jobs_were_granted_is_not_outside() {
+        let whole = Job {
+            capacity: 1_000,
+            ..job("whole", 1_000)
+        };
+        let f = fixture();
+        // It ends as this is measured, or starts.
+        let ended = Job {
+            state: JobState::Running,
+            ..whole.clone()
+        };
+        assert_eq!(f.queue.outside(&[ended]).unwrap().unwrap().busy, 0.0);
+        let f = fixture();
+        let started = f.enqueue(&whole);
+        started.admit_now().unwrap();
+        assert_eq!(f.queue.outside(&[]).unwrap().unwrap().busy, 0.0);
     }
 }

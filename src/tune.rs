@@ -64,7 +64,7 @@ const ASSUMPTIONS: [&str; 6] = [
 pub fn run(args: Args) -> Result<i32> {
     let repo = RepoConfig::discover(&config::current_dir()?)?;
     let capacity = MachineConfig::load()?.capacity;
-    let workload = config::workload(&repo.checkout());
+    let workload = config::workload(repo.dir());
     let current: Settings = repo
         .tasks
         .values()
@@ -498,6 +498,7 @@ impl Tuned {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::Limit;
 
     const ON_4_CORES: u32 = 4;
 
@@ -582,8 +583,31 @@ mod tests {
     }
 
     #[test]
+    fn checks_wait_for_resources_too() {
+        let at_once = |capacity, per_checkout, checkouts: [&str; 2]| {
+            let limit = Limit {
+                capacity,
+                per_checkout,
+            };
+            let checks = checkouts.map(|checkout| Record {
+                checkout: checkout.to_owned(),
+                uses: BTreeMap::from([("db".to_owned(), 1)]),
+                limits: BTreeMap::from([("db".to_owned(), limit)]),
+                ..check(0, 1, 10_000, 1)
+            });
+            let (times, _) = replayed(&checks, &Settings::new());
+            times[0] == times[1]
+        };
+        assert!(at_once(Some(2), None, ["/a", "/a"]));
+        assert!(!at_once(Some(1), None, ["/a", "/b"]));
+        assert!(at_once(None, Some(1), ["/a", "/b"]));
+        assert!(!at_once(None, Some(1), ["/a", "/a"]));
+    }
+
+    #[test]
     fn a_measured_weight_is_the_p90_of_the_cores_kept_busy() {
-        let checks = [1, 1, 2, 3, 1].map(|busy| check(0, 4, 1_000, busy));
+        let mut checks = [4, 1, 1, 2, 3, 1].map(|busy| check(0, 4, 1_000, busy));
+        checks[0].ok = Some(false);
         let measured = |checks: &[Record], from, min_weight| {
             let current = setting(from, min_weight);
             let (mut measured, _) = Measured::of(&current, checks, "ours", ON_4_CORES);
@@ -594,6 +618,6 @@ mod tests {
         assert_eq!(measured(&checks, 4, Some(2)), Some((3, None, 5)));
         assert_eq!(measured(&checks, 4, Some(4)), Some((3, Some(3), 5)));
         assert_eq!(measured(&checks, 3, None), None);
-        assert_eq!(measured(&checks[1..], 4, None), None);
+        assert_eq!(measured(&checks[..5], 4, None), None);
     }
 }

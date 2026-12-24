@@ -12,7 +12,7 @@ pub fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn enqueue(&self, job: &Job) -> Ticket<'_> {
+    pub fn enqueue(&self, job: &Job) -> Ticket<'_> {
         self.queue.enqueue(job, me()).unwrap()
     }
 
@@ -31,7 +31,7 @@ fn me() -> ProcessId {
     ProcessId::current().unwrap()
 }
 
-fn job(task: &str, weight: u32) -> Job {
+pub fn job(task: &str, weight: u32) -> Job {
     Job {
         task: task.to_owned(),
         weight,
@@ -105,6 +105,31 @@ fn a_poll_sees_what_other_processes_change() {
     }
     drop(running);
     assert_eq!(next.try_admit().unwrap(), Admission::Admitted { cores: 1 });
+}
+
+#[test]
+fn a_poll_sees_that_the_cpu_is_free_again() {
+    let f = fixture();
+    let on_1_000 = |weight| Job {
+        capacity: 1_000,
+        adapt_cpu: true,
+        ..job("test", weight)
+    };
+    let running = f.enqueue(&on_1_000(1));
+    running.admit_now().unwrap();
+    let next = f.enqueue(&on_1_000(200));
+    // Half of it still counts once it is measured again, 3 s after this.
+    f.queue
+        .conn
+        .execute(
+            "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, 1000, 900.0)",
+            [time::now() - 1_000],
+        )
+        .unwrap();
+    assert!(matches!(next.try_admit().unwrap(), Admission::Waiting(_)));
+    std::thread::sleep(Duration::from_secs(2));
+    let starts = Admission::Admitted { cores: 200 };
+    assert_eq!(next.try_admit().unwrap(), starts);
 }
 
 #[test]
@@ -185,10 +210,11 @@ fn a_parked_place_is_for_a_run_of_the_same_command_with_the_same_demands() {
         uses: vec![db(1)],
         ..job("e2e", 4)
     };
-    let mut ticket = f.enqueue(&parked);
-    let id = ticket.id;
-    ticket.park().unwrap();
-    let changes: [fn(&mut Job); 8] = [
+    let mut tickets = [(); 2].map(|()| f.enqueue(&parked));
+    for ticket in &mut tickets {
+        ticket.park().unwrap();
+    }
+    let changes: [fn(&mut Job); 9] = [
         |job| job.task = "test".into(),
         |job| job.args = vec!["--ui".into()],
         |job| job.dir = "/repo/web".into(),
@@ -197,15 +223,30 @@ fn a_parked_place_is_for_a_run_of_the_same_command_with_the_same_demands() {
         |job| job.min_weight = 1,
         |job| job.capacity = 6,
         |job| job.uses[0].amount = 2,
+        |job| job.adapt_cpu = true,
     ];
     for (i, change) in changes.iter().enumerate() {
         let mut other = parked.clone();
         change(&mut other);
         assert!(!f.enqueue(&other).resumed, "change {i}");
     }
-    let resumed = f.enqueue(&parked);
+    let again = Job {
+        enqueued_at: parked.enqueued_at + 1,
+        measure_only: true,
+        stop_signal: libc::SIGINT,
+        ..parked.clone()
+    };
+    let resumed = f.enqueue(&again);
     assert!(resumed.resumed);
-    assert_eq!(resumed.id, id);
+    let first = f.jobs().remove(0);
+    let expected = Job {
+        id: tickets[0].id,
+        owner: Some(me()),
+        enqueued_at: parked.enqueued_at,
+        state_since: first.state_since,
+        ..again
+    };
+    assert_eq!((resumed.id, first), (tickets[0].id, expected));
 }
 
 #[test]
@@ -233,21 +274,25 @@ fn a_stop_is_asked_of_a_job_once_and_a_kill_after_it() {
 }
 
 #[test]
-fn processes_that_open_a_new_queue_at_once_make_it_once() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(inspect(dir.path()).unwrap(), None);
-    assert!(!dir.path().join(QUEUE_DB_FILE).exists());
-    let barrier = std::sync::Barrier::new(8);
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                barrier.wait();
-                let queue = Queue::open(dir.path()).unwrap();
-                std::mem::forget(queue.enqueue(&job("test", 1), me()).unwrap());
-            });
-        }
-    });
-    assert_eq!(inspect(dir.path()).unwrap(), Some(8));
+fn a_queue_that_another_process_is_making_opens_once_it_is_made() {
+    // Before the other has changed the journal mode, and after.
+    for mode in ["DELETE", "WAL"] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = Connection::open(dir.path().join(QUEUE_DB_FILE)).unwrap();
+        other
+            .pragma_update_and_check(None, "journal_mode", mode, |_| Ok(()))
+            .unwrap();
+        other
+            .execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA}"))
+            .unwrap();
+        std::thread::scope(|threads| {
+            let opened = threads.spawn(|| Queue::open(dir.path())?.snapshot());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!opened.is_finished(), "{mode}");
+            other.execute_batch("COMMIT").unwrap();
+            assert_eq!(opened.join().unwrap().unwrap().jobs, []);
+        });
+    }
 }
 
 #[test]
@@ -281,7 +326,6 @@ fn a_queue_of_another_layout_or_protocol_is_refused_and_left_alone() {
         refused(since.enqueue(&job("lint", 1), me()).map(drop));
         // One that had it open before.
         refused(ticket.try_admit().map(drop));
-        refused(inspect(f.dir.path()).map(drop));
         f.queue.conn.execute_batch(back).unwrap();
         assert_eq!(f.jobs().len(), 1);
     }

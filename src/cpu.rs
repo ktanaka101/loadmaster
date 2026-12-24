@@ -77,13 +77,12 @@ impl Ticks {
         // SAFETY: the call allocated `count` integers at `info`.
         let ticks = unsafe { std::slice::from_raw_parts(info.cast::<u32>(), count as usize) };
         let (cpus, _) = ticks.as_chunks::<{ libc::CPU_STATE_MAX as usize }>();
-        let of = |state: libc::c_int| -> u64 {
-            let ticks = cpus.iter().map(|cpu| u64::from(cpu[state as usize]));
-            ticks.sum()
-        };
+        let idle = cpus.iter().map(|cpu| &cpu[libc::CPU_STATE_IDLE as usize]);
+        let idle: u64 = idle.copied().map(u64::from).sum();
+        let all: u64 = ticks.iter().copied().map(u64::from).sum();
         let now = Ticks {
-            busy: of(libc::CPU_STATE_USER) + of(libc::CPU_STATE_SYSTEM) + of(libc::CPU_STATE_NICE),
-            idle: of(libc::CPU_STATE_IDLE),
+            busy: all - idle,
+            idle,
         };
         // SAFETY: this frees what the call allocated, which is not used after.
         #[allow(deprecated)]
@@ -147,14 +146,20 @@ mod tests {
 
     #[test]
     fn the_time_of_a_childs_children_counts_once_they_are_waited_for() {
-        let before = time_of_children().unwrap();
-        let status = Command::new("sh")
-            .args(["-c", "sh -c 'head -c 400000000 /dev/zero | cksum'"])
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let used = time_of_children().unwrap() - before;
-        assert!(used >= Duration::from_millis(50), "{used:?}");
+        // The one's own time, and the system's for the other.
+        for work in [
+            "i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done",
+            "exec dd if=/dev/zero of=/dev/null bs=1048576 count=4000",
+        ] {
+            let before = time_of_children().unwrap();
+            let status = Command::new("sh")
+                .args(["-c", "sh -c \"$0\"; exit $?", work])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let used = time_of_children().unwrap() - before;
+            assert!(used >= Duration::from_millis(50), "{work}: {used:?}");
+        }
     }
 }

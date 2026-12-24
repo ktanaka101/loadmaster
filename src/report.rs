@@ -221,21 +221,6 @@ impl Report {
 
     fn lines(&self) -> String {
         let mut out = format!("history: {}\n", self.history);
-        if let Some(since) = self.since_ms {
-            out += &format!("only checks that got in line from {}\n", format_time(since));
-        }
-        if let Some(until) = self.until_ms {
-            out += &format!(
-                "only checks that got in line before {}\n",
-                format_time(until)
-            );
-        }
-        if let Some(dir) = &self.dir {
-            out += &format!("only checks run from directories containing `{dir}`\n");
-        }
-        if let Some(text) = &self.args {
-            out += &format!("only checks with an argument containing `{text}`\n");
-        }
         if self.skipped_lines > 0 {
             out += &format!(
                 "skipped {}: cut short, or written by loadmaster 0.15 or before\n",
@@ -497,8 +482,8 @@ mod tests {
 
     #[test]
     fn demand_is_what_would_have_run_without_a_line() {
-        // Three checks of 4 asked for at once, with a capacity of 8: one waited.
-        // And one that started with 2 of its 8 cores.
+        // With a capacity of 8, one of three waited, and later one started beside
+        // another with 2 of its 8 cores.
         let waited = Record {
             wait_ms: 10_000,
             ..passed(0)
@@ -508,10 +493,11 @@ mod tests {
             granted: Some(2),
             ..passed(100_000)
         };
-        let report = report(vec![passed(0), passed(0), waited, granted]);
+        let checks = [0, 0, 100_000, 200_000].map(passed);
+        let report = report([&checks[..], &[waited, granted]].concat());
         let section = &report.sections[0];
         assert_eq!((section.demand.peak, section.in_use.peak), (12, 8));
-        assert_eq!(section.demand.over_capacity, 0.5);
+        assert_eq!(section.demand.over_capacity, 2.0 / 3.0);
         assert_eq!(section.in_use.over_capacity, 0.0);
     }
 
@@ -545,22 +531,23 @@ mod tests {
 
     #[test]
     fn checks_that_used_more_than_they_asked_for_or_got_are_flagged() {
-        let used = |cores: u64, granted| Record {
-            cpu_ms: Some(cores * 10_000),
+        let used = |cores: f64, granted| Record {
+            cpu_ms: Some((cores * 10_000.0) as u64),
             granted,
             ..passed(0)
         };
-        // One in ten above its weight of 4 is not enough, two in eleven are.
-        let mut checks = vec![used(4, None); 9];
-        checks.push(used(6, None));
+        // One in ten well above its weight of 4 is not enough, two in eleven are.
+        let mut checks = vec![used(4.5, None); 9];
+        checks.push(used(6.0, None));
         let flags = |checks: &[Record]| {
             let row = &report(checks.to_vec()).sections[0].tasks[0];
             (row.over_weight, row.over_grant)
         };
         assert_eq!(flags(&checks), (false, Some(1)));
-        checks.push(used(6, None));
+        checks.push(used(6.0, None));
         assert_eq!(flags(&checks), (true, Some(2)));
-        assert_eq!(flags(&[used(4, Some(2)), used(4, None)]), (false, Some(1)));
+        let granted = [used(4.0, Some(2)), used(4.0, None)];
+        assert_eq!(flags(&granted), (false, Some(1)));
         assert_eq!(flags(&[passed(0)]), (false, None));
     }
 
@@ -573,6 +560,19 @@ mod tests {
         let checks = vec![failed(Some(13.5)), failed(Some(5.0)), failed(None), passed];
         let bad = &report(checks).sections[0].bad;
         assert_eq!((bad.saturated, bad.measured), (1, 2));
+    }
+
+    #[test]
+    fn run_times_are_of_the_checks_that_passed_and_waits_of_all() {
+        let failed = Record {
+            run_ms: Some(1),
+            wait_ms: 500,
+            ..failed(None)
+        };
+        let report = report(vec![passed(0), failed]);
+        let row = &report.sections[0].tasks[0];
+        assert_eq!(row.run_ms.median, Some(10_000));
+        assert_eq!(row.wait_ms.max, Some(500));
     }
 
     #[test]

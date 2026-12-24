@@ -150,10 +150,6 @@ impl RepoConfig {
         self.path.parent().unwrap_or(Path::new("/"))
     }
 
-    pub fn checkout(&self) -> PathBuf {
-        checkout_of(&self.path)
-    }
-
     pub fn task(&self, name: &str) -> Result<&Task> {
         self.tasks.get(name).with_context(|| {
             let tasks: Vec<&str> = self.tasks.keys().map(String::as_str).collect();
@@ -209,15 +205,10 @@ pub fn locate(start: &Path) -> Result<PathBuf> {
     )
 }
 
-/// The directory of a `.loadmaster.toml`, resolved, so that every path to it
-/// is the same checkout.
-fn checkout_of(config: &Path) -> PathBuf {
-    let dir = config.parent().unwrap_or(Path::new("/"));
-    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
-}
-
 pub fn this_checkout() -> Result<PathBuf> {
-    Ok(checkout_of(&locate(&current_dir()?)?))
+    let mut path = locate(&current_dir()?)?;
+    path.pop();
+    Ok(path)
 }
 
 /// What the worktrees of one repository share, since they run the same tasks:
@@ -320,6 +311,7 @@ fn version(text: &str) -> Result<Vec<u64>> {
     parts.with_context(|| format!("`{text}` is not a version such as 0.5.0"))
 }
 
+/// The OS resolves it, so a checkout has one path, however it was entered.
 pub fn current_dir() -> Result<PathBuf> {
     env::current_dir().context("cannot read the current directory")
 }

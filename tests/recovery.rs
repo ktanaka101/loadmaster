@@ -60,11 +60,6 @@ fn killing_loadmaster_keeps_the_slot_while_the_task_runs() {
         "{}",
         stdout(&status)
     );
-    assert!(
-        stdout(&status).contains("reclaimed 1 job"),
-        "{}",
-        stdout(&status)
-    );
     let quick = sandbox.run(&["run", "quick"]);
     assert!(quick.status.success());
     assert_eq!(stdout(&quick), "quick-ran\n");

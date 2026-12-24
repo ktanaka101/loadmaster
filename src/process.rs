@@ -280,7 +280,7 @@ fn look(pid: u32) -> io::Result<Option<Process>> {
         .map(|&c| c as u8)
         .take_while(|&c| c != 0)
         .collect();
-    Ok((info.pbi_status != libc::SZOMB).then(|| Process {
+    Ok(Some(Process {
         pid,
         name: String::from_utf8_lossy(&name).into_owned(),
         start_time: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
@@ -608,6 +608,22 @@ mod tests {
         group.signal(libc::SIGKILL).unwrap();
         wait_until(|| !group.is_alive());
         assert!(!unread.is_alive());
+    }
+
+    #[test]
+    fn a_group_is_alive_while_each_member_starts_the_next_and_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let end = dir.path().join("end");
+        let mut first = Command::new("perl")
+            .args(["-e", "for (1..1000) { exit if fork } mkdir $ARGV[0]"])
+            .arg(&end)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = ProcessGroup::led_by(first.id());
+        first.wait().unwrap();
+        while group.is_alive() {}
+        assert!(end.exists());
     }
 
     #[test]

@@ -125,7 +125,7 @@ fn ctrl_c_passes_each_time_and_counts_as_the_stop() {
 }
 
 #[test]
-fn a_cancel_sends_the_stop_signal_and_says_which() {
+fn a_cancel_sends_the_stop_signal_and_says_so() {
     let probe = Sandbox::new(4, "");
     let log = q(&probe.path("signals"));
     let script = format!(
@@ -151,7 +151,7 @@ fn a_cancel_sends_the_stop_signal_and_says_which() {
     assert!(
         sandbox
             .read("hold.err")
-            .contains("canceled with `loadmaster cancel`; sending it SIGINT"),
+            .contains("canceled with `loadmaster cancel`\n"),
         "{}",
         sandbox.read("hold.err")
     );

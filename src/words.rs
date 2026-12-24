@@ -126,3 +126,28 @@ pub fn display_command(words: &[String]) -> String {
     });
     quoted.collect::<Vec<_>>().join(" ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn a_command_is_shown_as_a_shell_reads_it() {
+        let words = ["--jobs=4", "a b", "it's", "", "$HOME", "*"].map(str::to_owned);
+        let shown = display_command(&words);
+        assert!(shown.starts_with("--jobs=4 "), "{shown}");
+        let print = format!("printf '[%s]' {shown}");
+        let read = Command::new("sh").args(["-c", &print]).output().unwrap();
+        assert_eq!(read.stdout, b"[--jobs=4][a b][it's][][$HOME][*]");
+    }
+
+    #[test]
+    fn a_list_names_three_and_counts_the_rest() {
+        let listed = |n: usize| join_few((1..=n).map(|i| i.to_string()));
+        assert_eq!(
+            [1, 2, 3, 5].map(listed),
+            ["1", "1 and 2", "1, 2 and 3", "1, 2, 3 and 2 more"]
+        );
+    }
+}
