@@ -105,7 +105,7 @@ pub fn render(repo: &RepoConfig, machine: &MachineConfig) -> String {
         out += "measure-only: jobs start at once and are only recorded\n";
     } else if !machine.adapt_to_outside_cpu {
         out += "CPU busy beyond what running jobs got: ignored (adapt_to_outside_cpu = false)\n";
-    } else if let Some(cores) = crate::process::online_cpus() {
+    } else if let Some(cores) = crate::cpu::cores() {
         let spare = cores.saturating_sub(capacity);
         out += &format!(
             "CPU busy beyond what running jobs got: lowers what jobs start with once it is more \
@@ -607,7 +607,7 @@ mod tests {
                cmd = [\"true\"]\n";
         let repo = repo(&text);
         let out = render(&repo, &machine(8));
-        let cores = crate::process::online_cpus().unwrap();
+        let cores = crate::cpu::cores().unwrap();
         let expected = format!(
             "{}: valid\ncapacity: 8 (default: 8 cores minus 2)\n\
              CPU busy beyond what running jobs got: lowers what jobs start with once it is more \

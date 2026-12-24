@@ -7,8 +7,8 @@ use rusqlite::{OptionalExtension, params};
 
 use super::wait::CpuOutside;
 use super::{Job, JobState, Queue, cores_in_use, load_jobs};
+use crate::cpu;
 use crate::error::Result;
-use crate::process;
 use crate::time;
 
 /// How long a measurement stands.
@@ -63,11 +63,11 @@ impl Queue {
         {
             return Ok(outside);
         }
-        let (Some(cores), Some(from)) = (process::online_cpus(), process::cpu_ticks()) else {
+        let (Some(cores), Some(from)) = (cpu::cores(), cpu::Ticks::now()) else {
             return Ok(None);
         };
         std::thread::sleep(SAMPLE);
-        let Some(to) = process::cpu_ticks() else {
+        let Some(to) = cpu::Ticks::now() else {
             return Ok(None);
         };
         // A job that ended meanwhile counts as the queue's.

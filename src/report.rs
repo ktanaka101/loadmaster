@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::config;
+use crate::cpu;
 use crate::error::{Error, Result};
 use crate::history::{self, CheckResult, Record};
-use crate::process;
 use crate::run::SATURATED;
 use crate::time::{format_ms, format_time, parse_time};
 use crate::words::print;
@@ -54,7 +54,7 @@ pub fn run(args: Args) -> Result<i32> {
         dir: args.dir.as_deref(),
         args: args.args.as_deref(),
         unreadable,
-        cpus: process::online_cpus(),
+        cpus: cpu::cores(),
     };
     if args.json {
         print(&format!("{:#}\n", json(records, &options)));

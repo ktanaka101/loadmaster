@@ -3,6 +3,7 @@
 mod cancel;
 mod check;
 mod config;
+mod cpu;
 mod doctor;
 mod error;
 mod guide;

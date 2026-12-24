@@ -509,21 +509,18 @@ fn signal_task(tx: &Transaction, job: &Job) -> Result<()> {
     let Some(child) = job.child.filter(|_| kill || !done) else {
         return Ok(());
     };
-    match child.signal(job.signal_to_stop(kill)) {
-        // A stopped task acts on it once it goes on.
-        Ok(()) => _ = child.signal(libc::SIGCONT),
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-        Err(source) => {
-            return Err(Error::CannotSignal {
-                id: job.id,
-                why: format!(
-                    "its loadmaster is gone, and its task's process group {} could not be \
-                     signalled",
-                    child.pgid
-                ),
-                source,
-            });
+    if let Err(source) = child.signal(job.signal_to_stop(kill)) {
+        if source.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
         }
+        return Err(Error::CannotSignal {
+            id: job.id,
+            why: format!(
+                "its loadmaster is gone, and its task's process group {} could not be signalled",
+                child.pgid
+            ),
+            source,
+        });
     }
     tx.execute(
         "UPDATE cancel_requests SET signal_done = max(signal_done, kill) WHERE job = ?1",

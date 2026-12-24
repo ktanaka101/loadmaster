@@ -8,9 +8,8 @@ use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::Result;
 use crate::history::{self, CheckResult, Record};
 use crate::json;
-use crate::process;
+use crate::process::describe_group;
 use crate::queue::{self, Admission, Job, JobId, JobState, PARK_TTL};
-use crate::run::name_group;
 use crate::time::{self, format_ms, format_since};
 use crate::usual::Usual;
 use crate::words::{format_ahead, print, tilde};
@@ -166,10 +165,10 @@ pub fn run(args: Args) -> Result<i32> {
 
 /// The machine's load, which also counts work outside the queue.
 fn load_line() -> String {
-    let Some(load) = process::load_average() else {
+    let Some(load) = crate::cpu::load_average() else {
         return String::new();
     };
-    let Some(cores) = process::online_cpus() else {
+    let Some(cores) = crate::cpu::cores() else {
         return format!("load average {load:.1} over the last minute\n");
     };
     let mut line = format!("load average {load:.1} over the last minute, on {cores} cores");
@@ -343,7 +342,7 @@ fn job_lines(
                 format!(
                     "its command exited, but {} still runs and holds the slot; `loadmaster \
                      cancel {}` stops it",
-                    name_group(&group),
+                    describe_group(group.pgid, &group.members()),
                     job.id
                 )
             }),

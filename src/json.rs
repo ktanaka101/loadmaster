@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use crate::config::MachineConfig;
 use crate::history::Record;
-use crate::process;
 use crate::queue::{self, Admission, Job, JobId, JobState, Outside, PROTOCOL, Snapshot, Use};
 use crate::usual::Usual;
 
@@ -63,7 +62,7 @@ pub fn status(status: &Status) -> Value {
             "busy_beyond_running_jobs": outside.busy,
             "start_limit": outside.cpu_limit(machine.capacity),
         })),
-        "load_average": process::load_average(),
+        "load_average": crate::cpu::load_average(),
         "resources": status.resources.iter().map(|&(name, used, capacity)| json!({
             "name": name,
             "in_use": used,

@@ -140,26 +140,17 @@ pub fn run(args: Args) -> Result<i32> {
                 queue.stop(job.id, args.kill)?;
             } else if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
                 && let Err(source) = owner.signal(libc::SIGCONT)
+                && owner.is_stopped()
             {
-                // Only if it still holds the job, stopped: since the
-                // snapshot it may have parked the job, handed it over or
-                // died, and the next look then stops the job without it.
-                let jobs = queue.snapshot()?.jobs;
-                if owner.is_stopped()
-                    && jobs
-                        .iter()
-                        .any(|j| j.id == job.id && j.owner == Some(owner))
-                {
-                    return Err(Error::CannotSignal {
-                        id: job.id,
-                        why: format!(
-                            "its loadmaster (process {}) is stopped, and could not be continued \
-                             to act on the request",
-                            owner.pid
-                        ),
-                        source,
-                    });
-                }
+                return Err(Error::CannotSignal {
+                    id: job.id,
+                    why: format!(
+                        "its loadmaster (process {}) is stopped, and could not be continued to \
+                         act on the request",
+                        owner.pid
+                    ),
+                    source,
+                });
             }
         }
         if !hinted && started.elapsed() >= CANCEL_HINT_AFTER {

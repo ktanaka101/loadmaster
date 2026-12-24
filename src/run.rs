@@ -6,15 +6,17 @@ use std::env;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::EXIT_ERROR;
 use crate::config::{self, MachineConfig, RepoConfig, Task};
+use crate::cpu;
 use crate::error::{Error, Result};
 use crate::held::{run_nested, take_refusals};
 use crate::history::{Outcome, Record};
-use crate::process::{self, ProcessId};
+use crate::process::{self, ProcessId, describe_group};
 use crate::queue::{self, Admission, Job, PARK_TTL, Queue, Ticket, Wait};
 use crate::runner::{self, HELD_ENV, Signals, SpawnError, WEIGHT_ENV};
 use crate::time::{self, format_duration, format_ms, format_since, millis};
@@ -275,95 +277,111 @@ impl Run<'_> {
         if let Some(path) = config::machine_config_override()? {
             command.env(config::CONFIG_ENV, path);
         }
-        runner::deliver_stop_signal(&mut command, self.task.stop_signal);
         // Of a job of the same ID, in a queue made anew since.
         take_refusals(self.state_dir, ticket.id);
         let (state_dir, id) = (self.state_dir.to_owned(), ticket.id);
         // On another thread, so with a connection of its own.
-        let register = move |group| Queue::open(&state_dir)?.record_child(id, group);
-        let cpu_before = process::children_cpu_time();
-        let mut child = match runner::spawn(&mut command, register) {
-            Ok(child) => child,
-            Err(SpawnError::Register(e)) => return Err(e),
+        let record_child = move |group| Queue::open(&state_dir)?.record_child(id, group);
+        let cpu_before = cpu::time_of_children();
+        let mut task = match runner::spawn(&mut command, self.task.stop_signal, record_child) {
+            Ok(task) => task,
+            Err(SpawnError::Record(e)) => return Err(e),
             Err(SpawnError::Spawn(e)) => {
                 record.outcome = Outcome::SpawnFailed;
                 return Ok(cannot_run(&self.task.cmd[0], &e));
             }
         };
         let started = Instant::now();
-        let machine_before = process::cpu_ticks();
+        let ticks_before = cpu::Ticks::now();
         record.wait_ms = millis(started.duration_since(self.since));
-        let canceled = |stop_sent: bool| {
-            // A look that fails (a busy database) is made again soon.
-            let kill = ticket.cancel_requested().ok()??;
-            if !kill && stop_sent {
-                return None;
-            }
-            say!(
-                "loadmaster: {who} was canceled with `loadmaster cancel`; sending it {}",
-                runner::signal_name(self.job.signal_to_stop(kill))
-            );
-            Some(if kill { libc::SIGKILL } else { libc::SIGTERM })
-        };
-        let mut forwarder = runner::Forwarder::new(self.task.stop_signal);
-        let mut descendants = process::Descendants::default();
-        let (status, stopped) = runner::wait(
-            &mut child,
-            &self.signals,
-            &mut forwarder,
-            &mut descendants,
-            canceled,
-        )
-        .map_err(|e| Error::io("cannot wait for the task", e))?;
+        let status = self
+            .supervise(&mut task, &ticket, who)
+            .map_err(|e| Error::io("cannot wait for the task", e))?;
         // Before the slot is released, which may wait for the database.
         record.run_ms = Some(millis(started.elapsed()));
-        record.cpu_ms = process::children_cpu_time()
+        record.cpu_ms = cpu::time_of_children()
             .zip(cpu_before)
             .and_then(|(after, before)| after.checked_sub(before))
             .map(millis);
-        record.load = process::load_average();
-        record.machine_busy = machine_busy(machine_before);
+        record.load = cpu::load_average();
+        record.machine_busy = machine_busy(ticks_before);
         record.signal = status.signal();
-        record.stopped = stopped;
+        record.stopped = task.stop_sent;
         record.ok = status
             .code()
             .map(|code| self.task.ok_exit_codes.contains(&code));
-        self.warn_of_processes_left(&child.group, &mut descendants);
-        if child.group.is_alive() {
+        self.warn_of_processes_left(&mut task);
+        if task.group.is_alive() {
             say!(
                 "loadmaster: `{}` exited, but processes it started are still running in its \
                  process group ({}); its slot stays taken until they exit",
                 self.task.name,
-                name_group(&child.group)
+                describe_group(task.group.pgid, &task.group.members())
             );
-            let handed_over = ticket.hand_over(|| {
-                forwarder.forward_pending(&child.group, &self.signals);
-                forwarder.stop_sent()
-            });
-            if let Err(e) = handed_over {
-                forwarder.forward_pending(&child.group, &self.signals);
+            let mut pass_on_the_last = || {
+                for signal in self.signals.take() {
+                    if task.group.is_alive() {
+                        task.pass_on(signal);
+                    }
+                }
+                task.stop_sent
+            };
+            if let Err(e) = ticket.hand_over(&mut pass_on_the_last) {
+                pass_on_the_last();
                 say!(
                     "loadmaster: warning: could not hand over job #{id}: {e} (it will be \
                      reclaimed once its processes exit)"
                 );
             }
         }
-        Ok(runner::exit_code(status))
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+
+    /// Until the task's command exits.
+    fn supervise(
+        &self,
+        task: &mut runner::Task,
+        ticket: &Ticket,
+        who: &str,
+    ) -> io::Result<ExitStatus> {
+        let mut polls = 0u64;
+        loop {
+            if let Some(status) = task.child.try_wait()? {
+                return Ok(status);
+            }
+            for signal in self.signals.take() {
+                task.pass_on(signal);
+            }
+            polls += 1;
+            if polls % 50 == 5 {
+                task.look();
+            }
+            // One that fails, as when the database is busy, is made again soon.
+            if polls.is_multiple_of(10)
+                && let Ok(Some(kill)) = ticket.cancel_requested()
+                && (kill || !task.stop_sent)
+            {
+                say!(
+                    "loadmaster: {who} was canceled with `loadmaster cancel`; sending it {}",
+                    runner::signal_name(self.job.signal_to_stop(kill))
+                );
+                task.pass_on(if kill { libc::SIGKILL } else { libc::SIGTERM });
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// They may keep ports or files that a later run needs. Not stopped: some are
     /// meant to stay, such as a build tool's daemon.
-    fn warn_of_processes_left(
-        &self,
-        group: &process::ProcessGroup,
-        seen: &mut process::Descendants,
-    ) {
-        seen.look(group);
+    fn warn_of_processes_left(&self, task: &mut runner::Task) {
+        task.look();
         let since = Instant::now();
-        let mut left = seen.outside_group(group.pgid);
+        let mut left = task.left_outside_group();
         while !left.is_empty() && since.elapsed() < LEFT_GRACE {
             thread::sleep(POLL_INTERVAL);
-            left = seen.outside_group(group.pgid);
+            left = task.left_outside_group();
         }
         if !left.is_empty() {
             say!(
@@ -371,7 +389,7 @@ impl Run<'_> {
                  group are still running ({}); nothing holds a slot for them, and they may hold \
                  ports or files that a later run needs",
                 self.task.name,
-                name_processes(&left)
+                process::list(&left)
             );
         }
     }
@@ -394,24 +412,10 @@ impl Line {
     }
 }
 
-fn name_processes(processes: &[process::Descendant]) -> String {
-    join_few(processes.iter().map(|p| format!("{} `{}`", p.pid, p.name)))
-}
-
-/// "process group 41: 41 `sh`, 42 `node` and 2 more".
-pub fn name_group(group: &process::ProcessGroup) -> String {
-    let members = group.members();
-    if members.is_empty() {
-        format!("process group {}", group.pgid)
-    } else {
-        format!("process group {}: {}", group.pgid, name_processes(&members))
-    }
-}
-
 /// The machine's busy cores since `before`, on average, to one decimal.
-fn machine_busy(before: Option<process::CpuTicks>) -> Option<f64> {
-    let share = process::cpu_ticks()?.busy_since(before?)?;
-    let cores = f64::from(process::online_cpus()?);
+fn machine_busy(before: Option<cpu::Ticks>) -> Option<f64> {
+    let share = cpu::Ticks::now()?.busy_since(before?)?;
+    let cores = f64::from(cpu::cores()?);
     Some((share * cores * 10.0).round() / 10.0)
 }
 
