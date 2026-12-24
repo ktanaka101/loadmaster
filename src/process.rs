@@ -134,10 +134,7 @@ fn has_running_member(pgid: u32) -> io::Result<bool> {
                 return Ok(true);
             }
         }
-        // For a moment after a SIGKILL, macOS lists nobody in a group that is
-        // still there.
-        let complete = listing.complete && !listing.members.is_empty();
-        let listed = complete.then_some(listing.members);
+        let listed = listing.complete.then_some(listing.members);
         if listed.is_some() && listed == previous {
             return Ok(false);
         }
@@ -149,7 +146,7 @@ fn has_running_member(pgid: u32) -> io::Result<bool> {
 /// With those that exited and are not waited for yet.
 struct Listing {
     members: Vec<u32>,
-    /// False if a process that could not be looked at may be another.
+    /// False if there may be others.
     complete: bool,
 }
 
@@ -352,6 +349,8 @@ fn look_at_another_users(pid: u32) -> io::Result<Option<Process>> {
     }))
 }
 
+/// The kernel copies them in one go. For up to half a second after the last one
+/// exited it lists nobody, while the group can still be signalled.
 #[cfg(target_os = "macos")]
 fn list_group(pgid: u32) -> io::Result<Listing> {
     let mut members = list_pids(libc::proc_listpgrppids, pgid)?;
@@ -473,6 +472,8 @@ fn list_group(pgid: u32) -> io::Result<Listing> {
             Ok(None) | Err(_) => listing.complete = false,
         }
     }
+    // One that is there was missed, or has gone since.
+    listing.complete &= !listing.members.is_empty();
     listing.members.sort_unstable();
     Ok(listing)
 }
@@ -607,6 +608,20 @@ mod tests {
         group.signal(libc::SIGKILL).unwrap();
         wait_until(|| !group.is_alive());
         assert!(!unread.is_alive());
+    }
+
+    #[test]
+    fn a_group_is_gone_as_soon_as_its_last_member_is_waited_for() {
+        for _ in 0..50 {
+            let mut only = Command::new("true");
+            // Forked, as tasks are: of a spawned one macOS forgets the group at once.
+            // SAFETY: it does nothing.
+            unsafe { only.pre_exec(|| Ok(())) };
+            let mut only = only.process_group(0).spawn().unwrap();
+            let group = ProcessGroup::led_by(only.id());
+            only.wait().unwrap();
+            assert!(!group.is_alive());
+        }
     }
 
     /// Its other threads keep it running, while Linux shows it as a zombie.
