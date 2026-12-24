@@ -3,7 +3,6 @@
 //! what the admission rule will make of them here.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,8 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::config::{self, MachineConfig, RepoConfig, Task};
 use crate::error::{Error, Result};
 use crate::json;
-use crate::queue::{self, Admission, Job, JobId, JobState};
-use crate::words::{count, join_and, print, who};
+use crate::queue::{self, Admission, JobState};
+use crate::words::{count, print, who};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -201,7 +200,6 @@ pub fn warnings(repo: &RepoConfig, machine: &MachineConfig) -> Vec<String> {
         .filter_map(|task| whole_machine(task, machine.capacity))
         .collect();
     warnings.extend(unlimited_resources(repo, machine));
-    warnings.extend(kept_out_while_waiting(repo, machine));
     warnings
 }
 
@@ -260,130 +258,6 @@ fn unlimited_resources(repo: &RepoConfig, machine: &MachineConfig) -> Vec<String
             )
         })
         .collect()
-}
-
-/// A run waiting for a resource that a long run holds starts only once the
-/// long run ends, and every job behind it leaves room for that start: a task
-/// that fits beside the long run but not beside the waiting run's start is
-/// kept out by the waiting run. Worked out by the admission rule itself on
-/// that picture. One warning per waiting task, since its weight is what can
-/// be changed.
-fn kept_out_while_waiting(repo: &RepoConfig, machine: &MachineConfig) -> Vec<String> {
-    let capacity = machine.capacity;
-    let limit_of = |name: &str| {
-        machine
-            .resources
-            .get(name)
-            .copied()
-            .or(repo.resource(name)?.capacity)
-    };
-    let job = |id: JobId, task: &Task, state: JobState, checkout: &str| Job {
-        id,
-        state,
-        checkout: PathBuf::from(checkout),
-        adapt_cpu: false,
-        ..Job::of(task, repo, machine)
-    };
-    // In u64: sums of u32 amounts cannot overflow it.
-    let amount = |task: &Task, name: &str| u64::from(task.uses.get(name).copied().unwrap_or(0));
-    // One clause per waiting task and holder, whichever resource keeps them
-    // apart.
-    let mut warned: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let mut warnings = Vec::new();
-    for (name, resource) in repo.resources() {
-        let users: Vec<&Task> = repo
-            .tasks()
-            .filter(|task| task.uses.contains_key(name))
-            .collect();
-        // Machine-wide, the runs are in checkouts of their own; within a
-        // checkout, the waiting run is in the holder's.
-        let scopes = [
-            (limit_of(name), "", "/waiter"),
-            (resource.per_checkout, " in its checkout", "/holder"),
-        ];
-        for (limit, scope, waiter_checkout) in scopes {
-            let Some(limit) = limit.map(u64::from) else {
-                continue;
-            };
-            for &waiter in &users {
-                let mut clauses = Vec::new();
-                for &holder in &users {
-                    let held = amount(holder, name).min(limit) + amount(waiter, name).min(limit);
-                    if held <= limit || warned.contains(&(&waiter.name, &holder.name)) {
-                        continue;
-                    }
-                    let h = job(1, holder, JobState::Running, "/holder");
-                    let w = job(2, waiter, JobState::Waiting, waiter_checkout);
-                    // The waiting run at its weight, at one core, or absent.
-                    let starts = |task: &Task, checkout: &str, waiter: Option<u32>| {
-                        let t = job(3, task, JobState::Waiting, checkout);
-                        let jobs = match waiter {
-                            Some(weight) => vec![
-                                h.clone(),
-                                Job {
-                                    weight,
-                                    ..w.clone()
-                                },
-                                t,
-                            ],
-                            None => vec![h.clone(), t],
-                        };
-                        let decided = queue::decide(&jobs, 3, None);
-                        matches!(decided, Some(Admission::Admitted { .. }))
-                    };
-                    // Kept out by its weight: it starts beside the holder,
-                    // and beside the waiting run's start if that took one
-                    // core, but not as it is.
-                    let crowded_in = |task: &Task, checkout: &str| {
-                        starts(task, checkout, None)
-                            && starts(task, checkout, Some(1))
-                            && !starts(task, checkout, Some(w.weight))
-                    };
-                    let crowded: Vec<String> = repo
-                        .tasks()
-                        .filter(|task| crowded_in(task, "/other"))
-                        .map(|task| {
-                            // In the holder's checkout, a per-checkout limit
-                            // may keep it out whatever the waiting run's
-                            // weight.
-                            let elsewhere = if crowded_in(task, "/holder") {
-                                ""
-                            } else {
-                                ", from other checkouts"
-                            };
-                            format!("`{}` ({}{elsewhere})", task.name, task.weight)
-                        })
-                        .collect();
-                    if crowded.is_empty() {
-                        continue;
-                    }
-                    warned.insert((&waiter.name, &holder.name));
-                    let holder = if holder.name == waiter.name {
-                        format!("another `{}` run", holder.name)
-                    } else {
-                        format!("`{}` (weight {})", holder.name, holder.weight.min(capacity))
-                    };
-                    let verb = if crowded.len() == 1 { "does" } else { "do" };
-                    clauses.push(format!(
-                        "while {holder} holds it, {} {verb} not fit beside the waiting run when \
-                         it starts",
-                        join_and(crowded)
-                    ));
-                }
-                if !clauses.is_empty() {
-                    warnings.push(format!(
-                        "a `{}` run (weight {}) waiting for `{name}`{scope} keeps other tasks \
-                         out: {}. A lower weight for `{}` leaves them room",
-                        waiter.name,
-                        waiter.weight.min(capacity),
-                        clauses.join("; "),
-                        waiter.name
-                    ));
-                }
-            }
-        }
-    }
-    warnings
 }
 
 fn table<const N: usize>(rows: &[[String; N]]) -> String {
@@ -450,136 +324,8 @@ mod tests {
         assert!(super::warnings(&repo, &machine(1)).is_empty());
     }
 
-    #[test]
-    fn a_run_waiting_for_a_resource_can_crowd_out_other_tasks() {
-        // As in real use, a long UI capture holds the browser. A unit run
-        // waiting for it starts only when the capture ends, and every check
-        // that fits beside the capture fits beside it. A capture waiting beside
-        // a unit run takes 8 cores when it starts, and a 5-core check that fits
-        // beside the unit run now does not fit then.
-        let text = "[resources.browser]\ncapacity = 1\n\n".to_owned()
-            + &task("ui", 8, "browser = 1")
-            + &task("unit", 3, "browser = 1")
-            + &task("types", 2, "")
-            + &task("lint", 1, "")
-            + &task("big", 5, "");
-        assert_eq!(
-            warnings_of(&text, 12),
-            [
-                "a `ui` run (weight 8) waiting for `browser` keeps other tasks out: while `unit` \
-                 (weight 3) holds it, `big` (5) does not fit beside the waiting run when it \
-                 starts. A lower weight for `ui` leaves them room",
-            ]
-        );
-        // Measure-only admits everything at once.
-        let mut measuring = machine(12);
-        measuring.measure_only = true;
-        assert!(warnings(&repo(&text), &measuring).is_empty());
-    }
-
     fn warnings_of(text: &str, capacity: u32) -> Vec<String> {
         warnings(&repo(text), &machine(capacity))
-    }
-
-    #[test]
-    fn runs_of_one_task_keep_nothing_from_others() {
-        // One `e2e` run waits for the other's db and starts when that one
-        // ends, with what it had: `test` fits beside it whenever it fits beside
-        // the other.
-        let text = "[resources.db]\nper_checkout = 1\n\n".to_owned()
-            + &task("e2e", 4, "db = 1")
-            + &task("test", 2, "");
-        assert!(warnings_of(&text, 8).is_empty());
-        assert!(warnings_of(&text.replace("weight = 4", "weight = 5"), 8).is_empty());
-    }
-
-    #[test]
-    fn a_task_kept_out_by_a_waiting_runs_weight_is_named_once() {
-        // `b` waits for the browser and the gpus that `a` holds; `c` fits
-        // beside `a`, and beside `b`'s start if `b` took fewer cores.
-        let text = "[resources.browser]\ncapacity = 1\n\n[resources.gpu]\ncapacity = 3\n\n"
-            .to_owned()
-            + &task("a", 3, "browser = 1, gpu = 2")
-            + &task("b", 8, "browser = 1, gpu = 2")
-            + &task("c", 5, "gpu = 1");
-        assert_eq!(
-            warnings_of(&text, 12),
-            [
-                "a `b` run (weight 8) waiting for `browser` keeps other tasks out: while `a` \
-                 (weight 3) holds it, `c` (5) does not fit beside the waiting run when it \
-                 starts. A lower weight for `b` leaves them room"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_task_kept_out_by_another_resource_is_not_counted() {
-        // `report` needs the gpu that `e2e` holds: it waits for that, not for
-        // the cores of the waiting `e2e` run.
-        let text = "[resources.db]\ncapacity = 1\n\n[resources.gpu]\ncapacity = 1\n\n".to_owned()
-            + &task("e2e", 4, "db = 1, gpu = 1")
-            + &task("report", 1, "gpu = 1");
-        assert!(warnings_of(&text, 8).is_empty());
-        // `smoke` waits for `e2e`'s db too, which no weight of `e2e` changes.
-        let text = text + &task("smoke", 1, "db = 1");
-        assert!(
-            !warnings_of(&text, 8)
-                .iter()
-                .any(|w| w.contains("`smoke` (1")),
-            "{:?}",
-            warnings_of(&text, 8)
-        );
-    }
-
-    #[test]
-    fn a_task_kept_out_in_the_holders_checkout_counts_from_others() {
-        // `report` needs the gpu, which `smoke` holds within its checkout:
-        // only runs from other checkouts are kept out by cores alone.
-        let text = "[resources.db]\ncapacity = 1\n\n[resources.gpu]\nper_checkout = 1\n\n"
-            .to_owned()
-            + &task("e2e", 4, "db = 1, gpu = 1")
-            + &task("smoke", 1, "db = 1, gpu = 1")
-            + &task("report", 5, "gpu = 1");
-        assert_eq!(
-            warnings_of(&text, 8),
-            [
-                "a `e2e` run (weight 4) waiting for `db` keeps other tasks out: while `smoke` \
-                 (weight 1) holds it, `report` (5, from other checkouts) does not fit beside the \
-                 waiting run when it starts. A lower weight for `e2e` leaves them room",
-                "a `report` run (weight 5) waiting for `gpu` in its checkout keeps other tasks \
-                 out: while `smoke` (weight 1) holds it, `report` (5, from other checkouts) does \
-                 not fit beside the waiting run when it starts. A lower weight for `report` \
-                 leaves them room",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_task_kept_out_only_from_other_checkouts_says_so() {
-        // In the holder's checkout, `t` and a one-core `w` already take 3 of
-        // its 2 dbs: only from other checkouts does `w`'s weight matter.
-        let text = "[resources.db]\nper_checkout = 2\n\n".to_owned()
-            + &task("h", 1, "db = 1")
-            + &task("w", 6, "db = 2")
-            + &task("t", 3, "db = 1");
-        let warnings = warnings_of(&text, 8);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("`t` (3, from other checkouts)")),
-            "{warnings:?}"
-        );
-    }
-
-    #[test]
-    fn huge_limits_do_not_overflow() {
-        let text = "[resources.db]\ncapacity = 4294967295\n\n".to_owned()
-            + &task("a", 4, "db = 2147483648")
-            + &task("b", 4, "db = 2147483648")
-            + &task("c", 4294967295, "");
-        let warnings = warnings_of(&text, 4294967295);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].starts_with("`c` has weight 4294967295"));
     }
 
     #[test]
