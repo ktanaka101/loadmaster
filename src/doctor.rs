@@ -99,17 +99,12 @@ pub fn run(args: Args) -> Result<i32> {
         None
     });
     let state_dir = config::state_dir()?;
-    let shown = tilde(&state_dir);
-    let writes = queue::try_writing(&state_dir);
+    let now = queue::open().and_then(|(_, queue)| queue.snapshot());
+    let jobs = now.map(|now| count(now.jobs.len(), "job"));
     findings.push(Finding::of(
-        "state directory",
-        writes.map(|()| format!("this process may write to {shown}")),
+        "queue",
+        jobs.map(|jobs| format!("{jobs} in {}", tilde(&state_dir))),
     ));
-    let jobs = queue::inspect(&state_dir).map(|jobs| match jobs {
-        Some(jobs) => format!("{} in it", count(jobs, "job")),
-        None => "none yet: the first run makes it".to_owned(),
-    });
-    findings.push(Finding::of("queue", jobs));
     if let Some(settings) = claude_code_settings() {
         findings.extend(claude_code(&settings, &state_dir, max_wait));
     }

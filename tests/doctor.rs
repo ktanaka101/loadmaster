@@ -53,18 +53,13 @@ impl Machine {
 fn what_does_not_work_is_a_problem() {
     let machine = Machine::new();
     let state = &machine.sandbox.state;
-    let checks = [
-        ".loadmaster.toml",
-        "machine config",
-        "state directory",
-        "queue",
-    ];
-    for check in checks {
+    for check in [".loadmaster.toml", "machine config", "queue"] {
         assert_eq!(machine.findings(state, check).0, Some(0));
         assert_eq!(machine.levels(check), ["ok"], "{check}");
     }
     machine.write("repo/.loadmaster.toml", "[tasks.x]\nweight = 0\n");
     machine.write("machine.toml", "capacity = 0\n");
+    fs::remove_file(state.join("queue-v4.db")).unwrap();
     fs::create_dir(state.join("queue-v4.db")).unwrap();
     for check in [".loadmaster.toml", "machine config", "queue"] {
         assert_eq!(machine.levels(check), ["problem"], "{check}");
@@ -75,7 +70,7 @@ fn what_does_not_work_is_a_problem() {
         let locked = machine.sandbox.path("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-        let (code, findings) = machine.findings(&locked, "state directory");
+        let (code, findings) = machine.findings(&locked, "queue");
         assert_eq!((code, findings[0].0.as_str()), (Some(1), "problem"));
     }
 }

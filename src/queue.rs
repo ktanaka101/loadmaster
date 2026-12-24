@@ -23,9 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, MachineConfig, RepoConfig, Task, VERSION};
@@ -266,7 +264,7 @@ pub fn open() -> Result<(PathBuf, Queue)> {
     Ok((dir, queue))
 }
 
-pub fn try_writing(state_dir: &Path) -> Result<()> {
+fn try_writing(state_dir: &Path) -> Result<()> {
     let name = format!(".write-test-{}-{}", std::process::id(), time::now());
     let probe = state_dir.join(name);
     make(state_dir)
@@ -293,11 +291,12 @@ fn make(state_dir: &Path) -> io::Result<()> {
 impl Queue {
     pub fn open(state_dir: &Path) -> Result<Queue> {
         make(state_dir)?;
-        let conn = Connection::open(state_dir.join(QUEUE_DB_FILE))?;
+        let path = state_dir.join(QUEUE_DB_FILE);
+        let conn = Connection::open(&path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // SQLite falls back to this without saying so.
         if conn.is_readonly(rusqlite::MAIN_DB)? {
-            bail!("its permissions let this process only read it");
+            bail!("this process may only read {}", path.display());
         }
         enable_wal(&conn)?;
         // A queue lost with the power names only processes that are gone.
@@ -684,24 +683,6 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
             result => return result,
         }
     }
-}
-
-/// Without making or changing the queue.
-pub fn inspect(state_dir: &Path) -> Result<Option<usize>> {
-    let path = state_dir.join(QUEUE_DB_FILE);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(1))?;
-    if layout(&conn)? == 0 {
-        return Ok(None);
-    }
-    check_shared(&conn, state_dir)?;
-    Ok(Some(load_jobs(&conn)?.len()))
 }
 
 fn check_shared(conn: &Connection, state_dir: &Path) -> Result<()> {
