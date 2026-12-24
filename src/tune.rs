@@ -19,23 +19,21 @@
 //!   more than the capacity together may peak at different times, and ones
 //!   that average less may peak together.
 //! - The machine has the capacity it has now; a measure-only check is
-//!   replayed as one admitted; a resource whose limits a record lacks (from
-//!   0.15 and before) is taken as unlimited.
+//!   replayed as one admitted.
 //! - Only the workload's own tasks change; every other check on the machine
 //!   keeps what it recorded, and is replayed beside them.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{self, MachineConfig, RepoConfig};
 use crate::error::{Error, Result};
-use crate::history::{self, HISTORY_FILE, Limit};
+use crate::history::{self, CheckResult, Record};
 use crate::queue::{self, Admission, Job, JobId, JobState, Use};
-use crate::report::{self, Check, CheckResult, format_duration, percentile};
+use crate::report::{self, format_duration, percentile};
 use crate::words::{print, tilde};
 
 #[derive(clap::Args)]
@@ -84,99 +82,38 @@ impl TaskSetting {
 /// The settings of a scenario: those of the workload's tasks, by name.
 pub type Settings = BTreeMap<String, TaskSetting>;
 
-/// A check as the replay sees it.
-#[derive(Debug, Clone)]
-pub struct Arrival {
-    /// When it first got in line, in Unix milliseconds.
-    pub at: u64,
-    /// Its job ID: its place among checks that got in line at the same
-    /// millisecond.
-    pub job: i64,
-    /// How long it ran, and the CPU time it used.
-    pub run_ms: u64,
-    pub cpu_ms: Option<u64>,
-    /// How long it waited, as recorded.
-    pub waited_ms: u64,
-    /// The cores it ran with.
-    pub had: u32,
-    pub task: String,
-    /// What it got in line with.
-    pub setting: TaskSetting,
-    pub uses: BTreeMap<String, u32>,
-    pub limits: BTreeMap<String, Limit>,
-    /// Its checkout, for the admission rule's per-checkout limits.
-    pub checkout: String,
-    /// Its workload: what settings it shares.
-    pub workload: String,
-    pub passed: bool,
+/// What a check got in line with.
+fn setting(check: &Record) -> TaskSetting {
+    TaskSetting {
+        weight: check.weight,
+        // One as high as its weight is recorded only as `sizes_itself`.
+        min_weight: check
+            .min_weight
+            .or(check.sizes_itself.then_some(check.weight)),
+    }
 }
 
-impl Arrival {
-    /// A check that ran, as recorded; `None` for one that never did.
-    pub fn of(check: &Check, workloads: &mut crate::config::Workloads) -> Option<Arrival> {
-        let run_ms = check.run_ms?;
-        Some(Arrival {
-            at: check.queued_at,
-            job: check.job,
-            run_ms,
-            cpu_ms: check.cpu_ms,
-            waited_ms: check.wait_ms,
-            had: check.granted.unwrap_or(check.weight).max(1),
-            task: check.task.clone(),
-            setting: TaskSetting {
-                weight: check.weight,
-                // One as high as its weight still says it sizes itself.
-                min_weight: check
-                    .min_weight
-                    .or(check.sizes_itself.then_some(check.weight)),
-            },
-            uses: check.uses.clone(),
-            limits: check.limits.clone(),
-            checkout: check.checkout.clone(),
-            workload: workloads.of(check.workload.as_deref(), &check.checkout),
-            passed: check.result == CheckResult::Passed,
-        })
+/// How long `check` runs with `cores`, set up as `setting`, and how many
+/// cores it keeps busy: as it did, unless it sizes itself by its cores and
+/// gets fewer than it had, when its CPU work, spread over the cores it had,
+/// is spread over these.
+fn run_with(check: &Record, cores: u32, setting: TaskSetting) -> (u64, f64) {
+    let run = check.run_ms.unwrap_or(0);
+    let had = check.cores();
+    if !setting.sizes_itself() || cores >= had {
+        return (run, check.cores_busy().unwrap_or(f64::from(had)));
     }
-
-    /// The cores it kept busy on average, as recorded, or the cores it had
-    /// where its CPU time was not.
-    fn busy(&self) -> f64 {
-        match self.cpu_ms {
-            Some(cpu) if self.run_ms > 0 => cpu as f64 / self.run_ms as f64,
-            _ => f64::from(self.had),
-        }
-    }
-
-    /// The cores it keeps busy on average when it runs `ran` ms with
-    /// `cores`, set up as `setting`.
-    fn busy_with(&self, cores: u32, ran: u64, setting: TaskSetting) -> f64 {
-        if !setting.sizes_itself() || cores >= self.had {
-            return self.busy();
-        }
-        match self.cpu_ms {
-            Some(cpu) if ran > 0 => cpu as f64 / ran as f64,
-            _ => f64::from(cores),
-        }
-    }
-
-    /// How long it runs with `cores`, set up as `setting`: as it did, unless
-    /// it sizes itself by its cores and gets fewer than it had, when its CPU
-    /// work, spread over the cores it had, is spread over these.
-    fn run_with(&self, cores: u32, setting: TaskSetting) -> u64 {
-        if !setting.sizes_itself() || cores >= self.had {
-            return self.run_ms;
-        }
-        let run = self.run_ms as f64;
-        let ms = match self.cpu_ms {
-            Some(cpu) => {
-                let cpu = cpu as f64;
-                let at_full = (cpu / f64::from(self.had)).min(run);
-                run - at_full + cpu / f64::from(cores)
-            }
-            None => run * f64::from(self.had) / f64::from(cores),
-        };
-        ms.ceil() as u64
-    }
+    let Some(cpu) = check.cpu_ms else {
+        let longer = run as f64 * f64::from(had) / f64::from(cores);
+        return (longer.ceil() as u64, f64::from(cores));
+    };
+    let (run, cpu) = (run as f64, cpu as f64);
+    let at_full = (cpu / f64::from(had)).min(run);
+    let ms = (run - at_full + cpu / f64::from(cores)).ceil();
+    (
+        ms as u64,
+        if ms > 0.0 { cpu / ms } else { f64::from(cores) },
+    )
 }
 
 /// What a replay found, of every check and of the workload's.
@@ -201,42 +138,41 @@ struct Running {
     busy: f64,
 }
 
-/// Replays `arrivals` (in any order) on a machine of `capacity`, the checks
-/// of `workload` set up as `settings` says (by task; one it does not name
-/// keeps what it recorded).
-pub fn replay(arrivals: &[Arrival], capacity: u32, workload: &str, settings: &Settings) -> Outcome {
-    let mut order: Vec<usize> = (0..arrivals.len()).collect();
-    order.sort_by_key(|&i| (arrivals[i].at, arrivals[i].job, i));
+/// Replays `checks`, which all ran, on a machine of `capacity`, those of
+/// `workload` set up as `settings` says (by task; one it does not name keeps
+/// what it recorded).
+pub fn replay(checks: &[Record], capacity: u32, workload: &str, settings: &Settings) -> Outcome {
+    let mut order: Vec<usize> = (0..checks.len()).collect();
+    order.sort_by_key(|&i| (checks[i].queued_at, checks[i].job, i));
     // Each check's setting in this scenario, by its rank in line.
     let set: Vec<TaskSetting> = order
         .iter()
         .map(|&i| {
-            let a = &arrivals[i];
-            let ours = (a.workload == workload)
-                .then(|| settings.get(&a.task).copied())
+            let check = &checks[i];
+            let ours = (check.workload == workload)
+                .then(|| settings.get(&check.task).copied())
                 .flatten();
-            ours.unwrap_or(a.setting).capped(capacity)
+            ours.unwrap_or(setting(check)).capped(capacity)
         })
         .collect();
-    let arrival = |rank: usize| &arrivals[order[rank]];
+    let arrival = |rank: usize| &checks[order[rank]];
     let mut outcome = Outcome::default();
     let (mut next, mut waiting, mut running) = (0, Vec::<usize>::new(), Vec::<Running>::new());
     let (mut busy_time, mut over_time) = (0u64, 0u64);
     let Some(first) = order.first() else {
         return outcome;
     };
-    let mut now = arrivals[*first].at;
+    let mut now = checks[*first].queued_at;
     loop {
-        while next < order.len() && arrival(next).at <= now {
+        while next < order.len() && arrival(next).queued_at <= now {
             waiting.push(next);
             next += 1;
         }
         running.retain(|r| r.end > now);
         if !waiting.is_empty() {
-            for (rank, cores) in admit(&waiting, &running, arrivals, &order, &set, capacity) {
+            for (rank, cores) in admit(&waiting, &running, checks, &order, &set, capacity) {
                 let a = arrival(rank);
-                let ran = a.run_with(cores, set[rank]);
-                let busy = a.busy_with(cores, ran, set[rank]);
+                let (ran, busy) = run_with(a, cores, set[rank]);
                 running.push(Running {
                     rank,
                     end: now + ran,
@@ -244,7 +180,7 @@ pub fn replay(arrivals: &[Arrival], capacity: u32, workload: &str, settings: &Se
                     busy,
                 });
                 waiting.retain(|&w| w != rank);
-                let (wait, turnaround) = (now - a.at, now + ran - a.at);
+                let (wait, turnaround) = (now - a.queued_at, now + ran - a.queued_at);
                 outcome.waits.push(wait);
                 outcome.turnarounds.push(turnaround);
                 if a.workload == workload {
@@ -262,7 +198,7 @@ pub fn replay(arrivals: &[Arrival], capacity: u32, workload: &str, settings: &Se
                 "{held} cores held of {capacity}: {running:?}"
             );
         }
-        let next_arrival = (next < order.len()).then(|| arrival(next).at);
+        let next_arrival = (next < order.len()).then(|| arrival(next).queued_at);
         let next_end = running.iter().map(|r| r.end).min();
         let Some(then) = [next_arrival, next_end].into_iter().flatten().min() else {
             break;
@@ -291,7 +227,7 @@ pub fn replay(arrivals: &[Arrival], capacity: u32, workload: &str, settings: &Se
 fn admit(
     waiting: &[usize],
     running: &[Running],
-    arrivals: &[Arrival],
+    checks: &[Record],
     order: &[usize],
     set: &[TaskSetting],
     capacity: u32,
@@ -305,7 +241,7 @@ fn admit(
     line.sort_by_key(|&(rank, _)| rank);
     let jobs: Vec<Job> = line
         .iter()
-        .map(|&(rank, granted)| job(rank, &arrivals[order[rank]], set[rank], granted, capacity))
+        .map(|&(rank, granted)| job(rank, &checks[order[rank]], set[rank], granted, capacity))
         .collect();
     queue::explain(&jobs, None)
         .into_iter()
@@ -318,7 +254,7 @@ fn admit(
 }
 
 /// The job a check is in the replay's line.
-fn job(rank: usize, a: &Arrival, s: TaskSetting, granted: Option<u32>, capacity: u32) -> Job {
+fn job(rank: usize, a: &Record, s: TaskSetting, granted: Option<u32>, capacity: u32) -> Job {
     let checkout = PathBuf::from(&a.checkout);
     Job {
         id: rank as JobId + 1,
@@ -368,21 +304,16 @@ pub const LEAST_RUNS: usize = 5;
 /// its passed runs kept busy, rounded up, within 1 to the capacity, with
 /// the runs it rests on. `None` if too few runs.
 pub fn measured_weight(
-    arrivals: &[Arrival],
+    checks: &[Record],
     workload: &str,
     task: &str,
     capacity: u32,
 ) -> Option<(u32, f64, usize)> {
-    let busy: Vec<f64> = arrivals
+    let busy: Vec<f64> = checks
         .iter()
-        .filter(|a| {
-            a.workload == workload
-                && a.task == task
-                && a.passed
-                && a.cpu_ms.is_some()
-                && a.run_ms > 0
-        })
-        .map(Arrival::busy)
+        .filter(|c| c.workload == workload && c.task == task)
+        .filter(|c| c.result() == CheckResult::Passed)
+        .filter_map(Record::cores_busy)
         .collect();
     if busy.len() < LEAST_RUNS {
         return None;
@@ -403,22 +334,16 @@ pub fn run(args: Args) -> Result<i32> {
     // The repository's, which all its worktrees share.
     let checkout = fs::canonicalize(repo.dir()).unwrap_or_else(|_| repo.dir().to_owned());
     let workload = config::workload(&checkout);
-    let path = config::state_dir()?.join(HISTORY_FILE);
-    let entries = match history::read(&path) {
-        Ok((entries, _)) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(Error::io(format!("cannot read {}", path.display()), e)),
-    };
+    let (records, _) = history::read(&config::state_dir()?)?;
     let now = history::unix_ms(SystemTime::now());
     let since = args.since.map(|t| t.at(now));
     let until = args.until.map(|t| t.at(now));
-    let mut workloads = config::Workloads::default();
-    let arrivals: Vec<Arrival> = report::checks(&entries)
-        .iter()
+    let checks: Vec<Record> = history::checks(records)
+        .into_iter()
         .filter(|c| since.is_none_or(|s| c.queued_at >= s) && until.is_none_or(|u| c.queued_at < u))
-        .filter_map(|c| Arrival::of(c, &mut workloads))
+        .filter(|c| c.run_ms.is_some())
         .collect();
-    let ours = arrivals.iter().filter(|a| a.workload == workload).count();
+    let ours = checks.iter().filter(|c| c.workload == workload).count();
     // The scenarios: as configured, with measured weights, with the
     // agent's own changes, which are checked first, whatever the history.
     // As the config declares them: the replay caps them at the capacity,
@@ -438,17 +363,17 @@ pub fn run(args: Args) -> Result<i32> {
     } else {
         Some(with_changes(&current, &args.set)?)
     };
-    if arrivals.len() < LEAST_CHECKS || ours == 0 {
+    if checks.len() < LEAST_CHECKS || ours == 0 {
         let message = format!(
             "too few checks to replay: {} on this machine, {ours} of this repository ({} at \
              least, and some of it, are needed); run checks through loadmaster for a while, then \
              again",
-            arrivals.len(),
+            checks.len(),
             LEAST_CHECKS
         );
         if args.json {
             let value = serde_json::json!({
-                "checks": arrivals.len(),
+                "checks": checks.len(),
                 "of_this_repository": ours,
                 "replayed": false,
                 "message": message,
@@ -462,7 +387,7 @@ pub fn run(args: Args) -> Result<i32> {
     let mut measured = current.clone();
     let mut changes = Vec::new();
     for (task, setting) in &mut measured {
-        if let Some((weight, p90, runs)) = measured_weight(&arrivals, &workload, task, capacity)
+        if let Some((weight, p90, runs)) = measured_weight(&checks, &workload, task, capacity)
             && weight != setting.weight.min(capacity)
         {
             // A min_weight above the new weight comes down with it.
@@ -488,16 +413,16 @@ pub fn run(args: Args) -> Result<i32> {
     }
     let outcomes: Vec<Outcome> = scenarios
         .iter()
-        .map(|(_, settings)| replay(&arrivals, capacity, &workload, settings))
+        .map(|(_, settings)| replay(&checks, capacity, &workload, settings))
         .collect();
-    let recorded: Vec<u64> = arrivals.iter().map(|a| a.waited_ms).collect();
-    let first = arrivals.iter().map(|a| a.at).min().unwrap_or(0);
-    let last = arrivals.iter().map(|a| a.at).max().unwrap_or(0);
+    let recorded: Vec<u64> = checks.iter().map(|c| c.wait_ms).collect();
+    let first = checks.iter().map(|c| c.queued_at).min().unwrap_or(0);
+    let last = checks.iter().map(|c| c.queued_at).max().unwrap_or(0);
 
     if args.json {
         let ms = |values: &[u64], p: f64| percentile(values, p);
         let value = serde_json::json!({
-            "checks": arrivals.len(),
+            "checks": checks.len(),
             "of_this_repository": ours,
             "capacity": capacity,
             "from_ms": first,
@@ -538,7 +463,7 @@ pub fn run(args: Args) -> Result<i32> {
          machine that ran from {} to {} ({ours} of them of this repository, from any of its \
          worktrees), replayed through the admission rule itself on {capacity} cores.\n\n",
         tilde(repo.path()),
-        arrivals.len(),
+        checks.len(),
         report::format_time(first),
         report::format_time(last),
     );
@@ -634,8 +559,7 @@ const ASSUMPTIONS: &[&str] = &[
     "Over capacity is estimated from the cores each check kept busy on average, not bounded: \
      checks may peak at other times than their averages say. A setting that raises it makes \
      checks slower and can make them time out.",
-    "Measure-only checks are replayed as admitted, and a resource whose limits a record lacks \
-     (from 0.15 and before) as unlimited.",
+    "Measure-only checks are replayed as admitted.",
     "Only this repository's tasks change; every other check keeps what it recorded.",
 ];
 
@@ -722,35 +646,28 @@ fn table(rows: &[impl AsRef<[String]>]) -> String {
 mod tests {
     use super::*;
 
-    fn arrival(at: u64, task: &str, weight: u32, run_ms: u64, cpu_ms: u64) -> Arrival {
-        Arrival {
-            at,
-            job: 0,
-            run_ms,
-            cpu_ms: Some(cpu_ms),
-            waited_ms: 0,
-            had: weight,
+    fn check(queued_at: u64, task: &str, weight: u32, run_ms: u64, cpu_ms: u64) -> Record {
+        Record {
             task: task.to_owned(),
-            setting: TaskSetting {
-                weight,
-                min_weight: None,
-            },
-            uses: BTreeMap::new(),
-            limits: BTreeMap::new(),
+            weight,
             checkout: "/repo".to_owned(),
             workload: "/repo".to_owned(),
-            passed: true,
+            queued_at,
+            run_ms: Some(run_ms),
+            cpu_ms: Some(cpu_ms),
+            ok: Some(true),
+            ..Record::default()
         }
     }
 
     #[test]
     fn checks_that_fit_run_at_once_and_others_wait_their_turn() {
         // Two checks of 4 on 4 cores, a second apart, each 10 s.
-        let arrivals = [
-            arrival(0, "test", 4, 10_000, 40_000),
-            arrival(1_000, "test", 4, 10_000, 40_000),
+        let checks = [
+            check(0, "test", 4, 10_000, 40_000),
+            check(1_000, "test", 4, 10_000, 40_000),
         ];
-        let out = replay(&arrivals, 4, "/repo", &Settings::new());
+        let out = replay(&checks, 4, "/repo", &Settings::new());
         assert_eq!(out.waits, [0, 9_000]);
         assert_eq!(out.turnarounds, [10_000, 19_000]);
         assert_eq!(out.over, 0.0);
@@ -762,7 +679,7 @@ mod tests {
                 min_weight: None,
             },
         )]);
-        let out = replay(&arrivals, 4, "/repo", &half);
+        let out = replay(&checks, 4, "/repo", &half);
         assert_eq!(out.waits, [0, 0]);
         assert!(out.over > 0.8, "{}", out.over);
     }
@@ -771,63 +688,56 @@ mod tests {
     fn a_task_that_may_start_with_fewer_runs_longer_on_fewer() {
         // 50 s at 8 cores, then 50 s of waiting for I/O: its CPU phase
         // takes twice as long on 4 cores.
-        let a = arrival(0, "test", 8, 100_000, 400_000);
+        let a = check(0, "test", 8, 100_000, 400_000);
         let consents = TaskSetting {
             weight: 8,
             min_weight: Some(1),
         };
-        assert_eq!(a.run_with(4, consents), 150_000);
-        assert_eq!(a.run_with(8, consents), 100_000);
+        let ran = |check: &Record, cores, setting| run_with(check, cores, setting).0;
+        assert_eq!(ran(&a, 4, consents), 150_000);
+        assert_eq!(ran(&a, 8, consents), 100_000);
         // More cores never shorten it; one that does not consent runs as
         // it did.
-        assert_eq!(a.run_with(16, consents), 100_000);
+        assert_eq!(ran(&a, 16, consents), 100_000);
         let fixed = TaskSetting {
             weight: 8,
             min_weight: None,
         };
-        assert_eq!(a.run_with(4, fixed), 100_000);
+        assert_eq!(ran(&a, 4, fixed), 100_000);
         // A min_weight as high as the weight still says it sizes itself.
         let equal = TaskSetting {
             weight: 4,
             min_weight: Some(4),
         };
-        assert_eq!(a.run_with(4, equal), 150_000);
+        assert_eq!(ran(&a, 4, equal), 150_000);
         // Without its CPU time: the cores it gets, all the while.
-        let unmeasured = Arrival {
-            cpu_ms: None,
-            ..a.clone()
-        };
-        assert_eq!(unmeasured.run_with(4, consents), 200_000);
-        assert_eq!(unmeasured.busy_with(4, 200_000, consents), 4.0);
+        let unmeasured = Record { cpu_ms: None, ..a };
+        assert_eq!(run_with(&unmeasured, 4, consents), (200_000, 4.0));
     }
 
     #[test]
     fn a_record_that_sizes_itself_runs_longer_on_fewer_cores() {
         // Recorded with min_weight = weight = 8: the record says it sizes
         // itself; replayed on 4 cores it takes longer.
-        let check = Check {
+        let sizes_itself = Record {
             sizes_itself: true,
-            ..crate::report::tests::check_for_tune(8, 100_000, 400_000)
+            ..check(0, "test", 8, 100_000, 400_000)
         };
-        let a = Arrival::of(&check, &mut crate::config::Workloads::default()).unwrap();
-        let out = replay(&[a], 4, "/elsewhere", &Settings::new());
-        assert_eq!(out.turnarounds, [150_000]);
-        let fixed = Check {
+        let fixed = Record {
             sizes_itself: false,
-            ..check
+            ..sizes_itself.clone()
         };
-        let a = Arrival::of(&fixed, &mut crate::config::Workloads::default()).unwrap();
-        assert_eq!(
-            replay(&[a], 4, "/elsewhere", &Settings::new()).turnarounds,
-            [100_000]
-        );
+        for (check, took) in [(sizes_itself, 150_000), (fixed, 100_000)] {
+            let out = replay(&[check], 4, "/elsewhere", &Settings::new());
+            assert_eq!(out.turnarounds, [took]);
+        }
     }
 
     #[test]
     fn other_workloads_keep_what_they_recorded() {
-        let mut other = arrival(0, "test", 4, 10_000, 40_000);
+        let mut other = check(0, "test", 4, 10_000, 40_000);
         other.workload = "/other".to_owned();
-        let arrivals = [other, arrival(1_000, "test", 4, 10_000, 40_000)];
+        let checks = [other, check(1_000, "test", 4, 10_000, 40_000)];
         // Lowering this workload's `test` lets it start beside the other's.
         let lower = Settings::from([(
             "test".to_owned(),
@@ -836,9 +746,9 @@ mod tests {
                 min_weight: None,
             },
         )]);
-        let out = replay(&arrivals, 4, "/repo", &lower);
+        let out = replay(&checks, 4, "/repo", &lower);
         assert_eq!(out.tasks["test"].0, [9_000]);
-        let out = replay(&arrivals, 5, "/repo", &lower);
+        let out = replay(&checks, 5, "/repo", &lower);
         assert_eq!(out.tasks["test"].0, [0]);
     }
 
@@ -853,26 +763,26 @@ mod tests {
             (seed >> 33) % n
         };
         for round in 0..30 {
-            let mut arrivals = Vec::new();
+            let mut checks = Vec::new();
             let mut at = 0;
             for i in 0..60 {
                 at += next(3_000);
                 let weight = 1 + next(6) as u32;
-                let mut a = arrival(
+                let mut a = check(
                     at,
                     ["lint", "unit", "e2e"][i % 3],
                     weight,
                     1 + next(20_000),
                     0,
                 );
-                a.cpu_ms = Some(a.run_ms * u64::from(weight) / 2);
+                a.cpu_ms = a.run_ms.map(|run| run * u64::from(weight) / 2);
                 if next(2) == 0 {
-                    a.setting.min_weight = Some(1);
+                    a.min_weight = Some(1);
                 }
                 if next(4) == 0 {
                     a.workload = "/other".to_owned();
                 }
-                arrivals.push(a);
+                checks.push(a);
             }
             let halve = Settings::from([(
                 "unit".to_owned(),
@@ -882,8 +792,8 @@ mod tests {
                 },
             )]);
             for settings in [Settings::new(), halve] {
-                let out = replay(&arrivals, 4 + round % 5, "/repo", &settings);
-                assert_eq!(out.waits.len(), arrivals.len(), "round {round}");
+                let out = replay(&checks, 4 + round % 5, "/repo", &settings);
+                assert_eq!(out.waits.len(), checks.len(), "round {round}");
                 assert!(out.waits.iter().zip(&out.turnarounds).all(|(w, t)| w <= t));
             }
         }
@@ -891,18 +801,18 @@ mod tests {
 
     #[test]
     fn a_measured_weight_is_the_p90_of_the_cores_kept_busy() {
-        let arrivals: Vec<Arrival> = [1_000, 1_200, 1_500, 2_500, 1_100]
+        let checks: Vec<Record> = [1_000, 1_200, 1_500, 2_500, 1_100]
             .iter()
-            .map(|&cpu| arrival(0, "unit", 4, 1_000, cpu))
+            .map(|&cpu| check(0, "unit", 4, 1_000, cpu))
             .collect();
         assert_eq!(
-            measured_weight(&arrivals, "/repo", "unit", 8),
+            measured_weight(&checks, "/repo", "unit", 8),
             Some((3, 2.5, 5))
         );
         assert_eq!(
-            measured_weight(&arrivals, "/repo", "unit", 2).map(|w| w.0),
+            measured_weight(&checks, "/repo", "unit", 2).map(|w| w.0),
             Some(2)
         );
-        assert_eq!(measured_weight(&arrivals[..4], "/repo", "unit", 8), None);
+        assert_eq!(measured_weight(&checks[..4], "/repo", "unit", 8), None);
     }
 }

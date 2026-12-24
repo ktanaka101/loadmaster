@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::config::MachineConfig;
+use crate::history::Record;
 use crate::process;
 use crate::queue::{
     Admission, Cause, Decision, Job, JobId, JobRef, JobState, Need, Outside, PROTOCOL, Shortage,
     Snapshot, Use, Wait,
 };
-use crate::report::Check;
 use crate::usual::Usual;
 
 /// The version of the format, in its `format` field.
@@ -37,7 +37,7 @@ pub struct Status<'a> {
     /// How long jobs usually run.
     pub usual: &'a Usual,
     /// The checks of `here` that ended lately, latest first.
-    pub recent: &'a [Check],
+    pub recent: &'a [&'a Record],
 }
 
 pub fn status(status: &Status) -> Value {
@@ -88,11 +88,11 @@ pub fn status(status: &Status) -> Value {
         "recent": status.recent.iter().map(|check| json!({
             "id": check.job,
             "task": check.task,
-            "result": crate::status::result_code(check.result),
+            "result": check.result(),
             "exit_code": check.exit_code,
             "run_ms": check.run_ms,
             "wait_ms": check.wait_ms,
-            "ended_at_ms": check.end(),
+            "ended_at_ms": check.ended_at(),
         })).collect::<Vec<_>>(),
     })
 }

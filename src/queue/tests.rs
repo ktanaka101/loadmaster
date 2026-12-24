@@ -46,7 +46,7 @@ fn said(admission: Admission) -> String {
 }
 
 fn history(f: &Fixture) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(f._dir.path().join(history::HISTORY_FILE))
+    std::fs::read_to_string(history::path(f._dir.path()))
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

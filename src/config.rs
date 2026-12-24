@@ -393,47 +393,6 @@ pub fn workload(checkout: &Path) -> String {
     }
 }
 
-/// Workloads of checkouts, each worked out once: for records of 0.15 and
-/// before, which do not say theirs.
-#[derive(Debug, Default)]
-pub struct Workloads(std::collections::HashMap<String, String>);
-
-impl Workloads {
-    /// `recorded`, or else the workload of the checkout that `path` (the
-    /// checkout, or for a record of 0.15 and before where it was run, which
-    /// may be inside it) belongs to: that of the nearest `.loadmaster.toml`.
-    pub fn of(&mut self, recorded: Option<&str>, path: &str) -> String {
-        if let Some(workload) = recorded {
-            return workload.to_owned();
-        }
-        self.0
-            .entry(path.to_owned())
-            .or_insert_with(|| {
-                let path = Path::new(path);
-                // One that is gone is known by its path, not by a config
-                // that survives in a parent of it.
-                if !path.exists() {
-                    return path.display().to_string();
-                }
-                let checkout = RepoConfig::find(path)
-                    .and_then(|config| config.parent().map(Path::to_owned))
-                    .and_then(|dir| std::fs::canonicalize(dir).ok());
-                workload(checkout.as_deref().unwrap_or(path))
-            })
-            .clone()
-    }
-
-    /// The workload of `checkout`, the resolved directory of a
-    /// `.loadmaster.toml`, worked out once.
-    pub fn of_checkout(&mut self, checkout: &Path) -> String {
-        let key = checkout.display().to_string();
-        self.0
-            .entry(key)
-            .or_insert_with(|| workload(checkout))
-            .clone()
-    }
-}
-
 /// The main git directory of the worktree whose `.git` is `git`: the
 /// directory itself, or, for a linked worktree's `.git` file, the one its
 /// `gitdir:` and that dir's `commondir` lead to.
@@ -717,18 +676,6 @@ mod workload_tests {
         fs::create_dir_all(&broken).unwrap();
         fs::write(broken.join(".git"), "gitdir: /nowhere\n").unwrap();
         assert_eq!(workload(&broken), broken.display().to_string());
-        // A record of 0.15 and before, run in a subdirectory: the checkout of
-        // the nearest config.
-        fs::write(main.join(".loadmaster.toml"), "").unwrap();
-        fs::create_dir_all(main.join("src")).unwrap();
-        let mut workloads = Workloads::default();
-        assert_eq!(
-            workloads.of(None, &main.join("src").display().to_string()),
-            common
-        );
-        // One that is gone, though a parent's config survives.
-        let gone = main.join("gone/sub").display().to_string();
-        assert_eq!(workloads.of(None, &gone), gone);
     }
 }
 

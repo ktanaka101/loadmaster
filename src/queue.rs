@@ -1047,19 +1047,19 @@ fn delete_job(tx: &Transaction, id: JobId) -> Result<()> {
     Ok(())
 }
 
-/// A history record for a job that its loadmaster process did not log
-/// itself, waiting until `waited_until`.
-fn record(job: &Job, outcome: Outcome, waited_until: SystemTime) -> Record<'_> {
+/// The history record of a job that its own loadmaster did not log, waiting
+/// until `waited_until`.
+fn record(job: &Job, outcome: Outcome, waited_until: SystemTime) -> Record {
     Record {
         job: job.id,
-        task: &job.task,
+        task: job.task.clone(),
         weight: job.weight,
         capacity: job.capacity,
         measure_only: job.measure_only,
-        dir: job.dir.to_string_lossy(),
-        checkout: Some(job.checkout.to_string_lossy()),
-        workload: Some(crate::config::workload(&job.checkout)),
-        args: &job.args,
+        dir: job.dir.to_string_lossy().into_owned(),
+        checkout: job.checkout.to_string_lossy().into_owned(),
+        workload: crate::config::workload(&job.checkout),
+        args: job.args.clone(),
         outcome,
         queued_at: history::unix_ms(job.enqueued_at),
         wait_ms: millis(
@@ -1067,25 +1067,15 @@ fn record(job: &Job, outcome: Outcome, waited_until: SystemTime) -> Record<'_> {
                 .duration_since(job.enqueued_at)
                 .unwrap_or_default(),
         ),
-        run_ms: None,
-        cpu_ms: None,
-        load: None,
-        machine_busy: None,
-        signal: None,
-        exit_code: None,
-        started: None,
-        ok: None,
-        stopped: false,
         granted: job.granted.filter(|&granted| granted < job.weight),
         min_weight: Some(job.min_weight).filter(|&least| least < job.weight),
-        // Whether its task declared one is not in the queue.
-        sizes_itself: false,
         uses: job
             .uses
             .iter()
             .map(|u| (u.name.clone(), u.amount))
             .collect(),
         limits: limits(&job.uses),
+        ..Record::default()
     }
 }
 

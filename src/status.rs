@@ -7,13 +7,13 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::{MachineConfig, RepoConfig};
 use crate::error::Result;
-use crate::history::{self, HISTORY_FILE};
+use crate::history::{self, CheckResult, Record};
 use crate::json;
 use crate::process;
 use crate::queue::{self, Admission, Decision, Job, JobId, JobState, PARK_TTL};
-use crate::report::{self, Check, CheckResult, format_duration};
+use crate::report::format_duration;
 use crate::run::name_group;
-use crate::usual::{self, Usual};
+use crate::usual::Usual;
 use crate::words::{format_ahead, print, tilde};
 
 #[derive(clap::Args)]
@@ -49,12 +49,10 @@ pub fn run(args: Args) -> Result<i32> {
         .ok()
         .and_then(|cwd| RepoConfig::find(&cwd))
         .and_then(|config| config.parent().and_then(|dir| fs::canonicalize(dir).ok()));
-    // One read of the end of the history, for both.
-    let entries = history::read_recent(&state_dir.join(HISTORY_FILE), usual::RECENT_BYTES)
-        .unwrap_or_default();
-    let usual = Usual::of(&entries);
+    let checks = history::checks(history::read_recent(&state_dir));
+    let usual = Usual::of(&checks);
     let recent = here.as_deref().map_or_else(Vec::new, |here| {
-        recent_checks(&entries, here, &snapshot.jobs)
+        recent_checks(&checks, here, &snapshot.jobs)
     });
     if args.json {
         let value = json::status(&json::Status {
@@ -401,14 +399,14 @@ fn job_lines(
 
 /// The checks of the checkout `here` that ended lately, latest first: what
 /// became of a run whose output an agent lost (its tool timed out, say).
-fn recent_lines(recent: &[Check]) -> String {
+fn recent_lines(recent: &[&Record]) -> String {
     if recent.is_empty() {
         return String::new();
     }
     let now = history::unix_ms(SystemTime::now());
     let mut out = "\nended lately, from this checkout:\n".to_owned();
     for check in recent {
-        let ago = format_duration(Duration::from_millis(now.saturating_sub(check.end())));
+        let ago = format_duration(Duration::from_millis(now.saturating_sub(check.ended_at())));
         let ran = check.run_ms.map_or(String::new(), |ms| {
             format!(" in {}", format_duration(Duration::from_millis(ms)))
         });
@@ -419,22 +417,10 @@ fn recent_lines(recent: &[Check]) -> String {
             "#{} `{}` {}{ran}{code}, {ago} ago\n",
             check.job,
             check.task,
-            result_words(check.result)
+            result_words(check.result())
         );
     }
     out
-}
-
-/// A check's result in `status --json`: one of a fixed set of values.
-pub fn result_code(result: CheckResult) -> &'static str {
-    match result {
-        CheckResult::Passed => "passed",
-        CheckResult::Failed => "failed",
-        CheckResult::Killed => "killed",
-        CheckResult::LeftLine => "left_line",
-        CheckResult::NotRun => "not_run",
-        CheckResult::Canceled => "canceled",
-    }
 }
 
 /// A check's result, as `status` words it.
@@ -454,29 +440,24 @@ const LATELY: Duration = Duration::from_secs(30 * 60);
 /// At most this many checks that ended lately are shown.
 const RECENT: usize = 5;
 
-/// The checks of `checkout` that ended lately, latest first, from the
-/// latest `entries` of the history: not those still in the queue (one that
-/// gave up and was resumed, or keeps its place), whose last record is not
-/// their end.
-fn recent_checks(entries: &[history::Entry], checkout: &Path, queued: &[Job]) -> Vec<Check> {
+/// The checks of `checkout` that ended lately, latest first: not one that
+/// gave up and keeps its place, or resumed it.
+fn recent_checks<'c>(checks: &'c [Record], checkout: &Path, queued: &[Job]) -> Vec<&'c Record> {
     let since = history::unix_ms(SystemTime::now() - LATELY);
     let checkout = checkout.to_string_lossy();
-    let mut checks: Vec<Check> = report::checks(entries)
-        .into_iter()
-        .filter(|c| c.checkout == checkout && c.end() >= since)
+    let mut recent: Vec<&Record> = checks
+        .iter()
+        .filter(|c| c.checkout == checkout && c.ended_at() >= since)
         .filter(|c| {
-            // The same job: its ID, checkout and time in line (an ID can come
-            // back in a queue made anew).
-            !queued.iter().any(|job| {
-                job.id == c.job
-                    && job.checkout.to_string_lossy() == c.checkout
-                    && history::unix_ms(job.enqueued_at).abs_diff(c.queued_at) <= 1_000
-            })
+            // A job ID can come back in a queue made anew.
+            !queued
+                .iter()
+                .any(|job| (job.id, history::unix_ms(job.enqueued_at)) == (c.job, c.queued_at))
         })
         .collect();
-    checks.sort_by_key(|c| std::cmp::Reverse(c.end()));
-    checks.truncate(RECENT);
-    checks
+    recent.sort_by_key(|c| std::cmp::Reverse(c.ended_at()));
+    recent.truncate(RECENT);
+    recent
 }
 
 fn plural(n: u32) -> &'static str {

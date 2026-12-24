@@ -16,7 +16,7 @@ use crate::check;
 use crate::config::{self, MachineConfig, RepoConfig, Task};
 use crate::error::{Error, Result};
 use crate::held::{holder_here, take_refusals};
-use crate::history::{self, HISTORY_FILE, Outcome, Record, millis};
+use crate::history::{self, Outcome, Record, millis};
 use crate::process::{self, ProcessId};
 use crate::queue::{
     self, Admission, Cause, JobId, JobRequest, JobState, PARK_TTL, QUEUE_DB_FILE, Queue, Snapshot,
@@ -161,31 +161,20 @@ pub fn run(args: Args) -> Result<i32> {
 
     let mut record = Record {
         job: ticket.id(),
-        task: &task.name,
+        task: task.name.clone(),
         weight: task.weight,
         capacity: machine.capacity,
         measure_only: machine.measure_only,
-        dir: cwd.to_string_lossy(),
-        checkout: Some(checkout.to_string_lossy()),
-        workload: Some(config::workload(&checkout)),
-        args: &args.args,
-        outcome: Outcome::Exited,
+        dir: cwd.to_string_lossy().into_owned(),
+        checkout: checkout.to_string_lossy().into_owned(),
+        workload: config::workload(&checkout),
+        args: args.args.clone(),
         queued_at: history::unix_ms(queued_at),
-        wait_ms: 0,
-        run_ms: None,
-        cpu_ms: None,
-        load: None,
-        machine_busy: None,
-        signal: None,
-        exit_code: None,
-        started: None,
-        ok: None,
-        stopped: false,
-        granted: None,
         min_weight: (min_weight < task.weight).then_some(min_weight),
         sizes_itself: task.min_weight.is_some(),
         uses: task.uses.clone(),
         limits: queue::limits(&uses),
+        ..Record::default()
     };
     // Set once this run's line is written.
     let mut logged = false;
@@ -684,17 +673,16 @@ fn load_failure(
 /// if that run failed from the load as far as loadmaster can tell (see
 /// [`load_failure`]) and ended at most [`OUTSIDE_RECENT`] ago.
 fn failed_saturated(state_dir: &Path, task: &str, checkout: &Path) -> Option<f64> {
-    let entries = history::read_recent(&state_dir.join(HISTORY_FILE), 1 << 20).ok()?;
+    let records = history::read_recent(state_dir);
     let checkout = checkout.to_string_lossy();
-    let last = entries
+    let last = records
         .iter()
         .rev()
-        .find(|e| e.task == task && e.checkout.as_deref() == Some(&*checkout))?;
+        .find(|r| r.task == task && r.checkout == checkout)?;
     let cores = process::online_cpus()? as f64;
     let run_ms = last.run_ms?;
     let share = last.machine_busy? / cores;
-    let ended = last.queued_at + last.wait_ms + run_ms;
-    let ago = history::unix_ms(SystemTime::now()).saturating_sub(ended);
+    let ago = history::unix_ms(SystemTime::now()).saturating_sub(last.ended_at());
     (last.outcome == Outcome::Exited
         && load_failure(last.signal, last.ok, last.stopped, share, run_ms)
         && ago <= millis(OUTSIDE_RECENT))
@@ -984,7 +972,7 @@ fn wait_key(wait: &Wait) -> String {
 /// How a run ended, for its last line. `ran` is how long the task ran,
 /// `waited` how long it waited first.
 fn ended(record: &Record, code: i32, ran: Option<Duration>) -> String {
-    let who = who(record.job, record.task);
+    let who = who(record.job, &record.task);
     let waited = Duration::from_millis(record.wait_ms);
     let waited = if waited >= Duration::from_secs(1) {
         format!("; waited {}", format_duration(waited))

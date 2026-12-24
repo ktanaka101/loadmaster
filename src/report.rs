@@ -4,16 +4,14 @@
 //! Runs are grouped by machine setting (measure-only or admission, and the
 //! capacity), so a measure-only baseline can be compared with admission.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::config;
 use crate::error::{Error, Result};
-use crate::history::{self, Entry, HISTORY_FILE, Outcome};
+use crate::history::{self, CheckResult, Record};
 use crate::process;
-use crate::queue::PARK_TTL;
 use crate::words::print;
 
 #[derive(clap::Args)]
@@ -41,12 +39,8 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<i32> {
-    let path = config::state_dir()?.join(HISTORY_FILE);
-    let (entries, unreadable) = match history::read(&path) {
-        Ok(read) => read,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), 0),
-        Err(e) => return Err(Error::io(format!("cannot read {}", path.display()), e)),
-    };
+    let state_dir = config::state_dir()?;
+    let (records, unreadable) = history::read(&state_dir)?;
     let now = history::unix_ms(SystemTime::now());
     let since = args.since.map(|time| time.at(now));
     let until = args.until.map(|time| time.at(now));
@@ -56,7 +50,7 @@ pub fn run(args: Args) -> Result<i32> {
         return Err(Error::Usage("--until must be after --since".to_owned()));
     }
     let options = Options {
-        source: &path,
+        source: &history::path(&state_dir),
         since,
         until,
         dir: args.dir.as_deref(),
@@ -65,196 +59,11 @@ pub fn run(args: Args) -> Result<i32> {
         cpus: process::online_cpus(),
     };
     if args.json {
-        print(&format!("{:#}\n", json(&entries, &options)));
+        print(&format!("{:#}\n", json(records, &options)));
     } else {
-        print(&render(&entries, &options));
+        print(&render(records, &options));
     }
     Ok(0)
-}
-
-/// How long after giving up a re-run can still have resumed the place: the
-/// parked job's lifetime, plus slack for a busy database (parking can wait
-/// for it) and clocks.
-const RESUME_WINDOW: Duration = PARK_TTL.saturating_add(Duration::from_secs(120));
-
-/// One request for a check, from first getting in line to its end. Re-runs
-/// after `--max-wait` resume the same job, so they are joined into one.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Check {
-    pub job: i64,
-    pub task: String,
-    /// The caller's directory (lossy).
-    pub dir: String,
-    /// Its checkout (see [`Entry::checkout`]).
-    pub checkout: String,
-    /// Its workload, if recorded (see [`crate::config::workload`]).
-    pub workload: Option<String>,
-    /// The extra arguments of its last run.
-    pub args: Vec<String>,
-    pub weight: u32,
-    pub capacity: u32,
-    pub measure_only: bool,
-    /// When it first got in line, in Unix milliseconds.
-    pub queued_at: u64,
-    /// From first getting in line until the task started (or, for a check
-    /// that never ran, until it ended).
-    pub wait_ms: u64,
-    pub run_ms: Option<u64>,
-    pub cpu_ms: Option<u64>,
-    pub load: Option<f64>,
-    /// The machine's CPUs busy while it ran, in cores (see
-    /// [`Entry::machine_busy`]).
-    pub machine_busy: Option<f64>,
-    /// The cores it started with, if fewer than its weight.
-    pub granted: Option<u32>,
-    /// The least cores it may start with, if fewer than its weight.
-    pub min_weight: Option<u32>,
-    /// Whether it sizes itself by its cores (see [`Entry::sizes_itself`]).
-    pub sizes_itself: bool,
-    /// The resources it used, by name.
-    pub uses: BTreeMap<String, u32>,
-    /// Their limits, as it got in line with them.
-    pub limits: BTreeMap<String, crate::history::Limit>,
-    /// What its last run exited with.
-    pub exit_code: Option<i32>,
-    pub result: CheckResult,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckResult {
-    Passed,
-    /// The task exited with a non-zero code.
-    Failed,
-    /// Ended by a signal while running (usually a timeout under load), or
-    /// by loadmaster's request to stop it (its stop signal), or its
-    /// loadmaster process was killed while it ran: the harm admission is
-    /// meant to remove.
-    Killed,
-    /// Stopped waiting before it started: a signal or a kill while waiting,
-    /// or it gave up and was not re-run. The cost of waiting.
-    LeftLine,
-    /// Could not be started: the program failed to start, or loadmaster
-    /// itself failed.
-    NotRun,
-    /// Stopped with `loadmaster cancel`: on purpose, so it says nothing about
-    /// the machine and is left out of the counts.
-    Canceled,
-}
-
-impl Check {
-    /// When it ended, in Unix milliseconds.
-    pub fn end(&self) -> u64 {
-        self.queued_at + self.wait_ms + self.run_ms.unwrap_or(0)
-    }
-}
-
-/// How far apart the times a job got in line can be, as its loadmaster
-/// recorded it and as the queue did: at most the wait for the database lock.
-const SAME_JOB: Duration = Duration::from_secs(120);
-
-/// Joins history entries into checks, roughly in the order they ended.
-pub fn checks(entries: &[Entry]) -> Vec<Check> {
-    // `loadmaster cancel` logs its own record, besides the run's: when each
-    // canceled job got in line, by job ID, task and directory (IDs start
-    // over in a new queue database: one deleted, or a new layout's file).
-    let mut canceled: HashMap<(i64, &str, &str), Vec<u64>> = HashMap::new();
-    for entry in entries.iter().filter(|e| e.outcome == Outcome::Canceled) {
-        canceled
-            .entry((entry.job, &entry.task, &entry.dir))
-            .or_default()
-            .push(entry.queued_at);
-    }
-    let mut checks = joined(entries.iter().filter(|e| e.outcome != Outcome::Canceled));
-    for check in &mut checks {
-        let same =
-            |&queued_at: &u64| queued_at.abs_diff(check.queued_at) <= SAME_JOB.as_millis() as u64;
-        if canceled
-            .get(&(check.job, check.task.as_str(), check.dir.as_str()))
-            .is_some_and(|times| times.iter().any(same))
-        {
-            check.result = CheckResult::Canceled;
-        }
-    }
-    checks
-}
-
-fn joined<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<Check> {
-    // Checks that gave up, by job ID: their first and latest attempt.
-    let mut parked: HashMap<i64, (&Entry, &Entry)> = HashMap::new();
-    let mut checks = Vec::new();
-    for entry in entries {
-        let mut first = entry;
-        if let Some((earlier, latest)) = parked.remove(&entry.job) {
-            if resumes(latest, entry) {
-                first = earlier;
-            } else {
-                // Not a re-run (the job ID was reused after the database was
-                // recreated): the earlier place was abandoned.
-                checks.push(join(earlier, latest));
-            }
-        }
-        if entry.outcome == Outcome::GaveUp {
-            parked.insert(entry.job, (first, entry));
-        } else {
-            checks.push(join(first, entry));
-        }
-    }
-    // Places that were given up and never resumed.
-    let mut abandoned: Vec<(&Entry, &Entry)> = parked.into_values().collect();
-    abandoned.sort_by_key(|(first, _)| first.queued_at);
-    checks.extend(abandoned.into_iter().map(|(first, last)| join(first, last)));
-    checks
-}
-
-/// Whether `next` can be a re-run that resumed the place `gave_up` kept: the
-/// same resume key as the queue's, within the place's lifetime.
-fn resumes(gave_up: &Entry, next: &Entry) -> bool {
-    let parked_at = gave_up.queued_at + gave_up.wait_ms;
-    // A `lost` record carries the time the job first got in line.
-    let after = next.outcome == Outcome::Lost || next.queued_at >= gave_up.queued_at;
-    (&next.dir, &next.task, &next.args) == (&gave_up.dir, &gave_up.task, &gave_up.args)
-        && after
-        && next.queued_at <= parked_at.saturating_add(RESUME_WINDOW.as_millis() as u64)
-}
-
-fn join(first: &Entry, last: &Entry) -> Check {
-    let result = match last.outcome {
-        Outcome::Exited if last.signal.is_some() => CheckResult::Killed,
-        Outcome::Exited if last.ok == Some(true) => CheckResult::Passed,
-        // Stopped (by its stop signal) and exited with a code of its own,
-        // as one that cleans up does.
-        Outcome::Exited if last.stopped => CheckResult::Killed,
-        Outcome::Exited => CheckResult::Failed,
-        Outcome::Lost if last.started == Some(false) => CheckResult::LeftLine,
-        Outcome::Lost => CheckResult::Killed,
-        Outcome::Interrupted | Outcome::GaveUp => CheckResult::LeftLine,
-        Outcome::SpawnFailed | Outcome::Error => CheckResult::NotRun,
-        Outcome::Canceled => CheckResult::Canceled,
-    };
-    Check {
-        job: last.job,
-        task: last.task.clone(),
-        dir: last.dir.clone(),
-        checkout: last.checkout().to_owned(),
-        workload: last.workload.clone(),
-        args: last.args.clone(),
-        weight: last.weight,
-        capacity: last.capacity,
-        measure_only: last.measure_only,
-        queued_at: first.queued_at,
-        wait_ms: (last.queued_at + last.wait_ms).saturating_sub(first.queued_at),
-        run_ms: last.run_ms,
-        cpu_ms: last.cpu_ms,
-        load: last.load,
-        machine_busy: last.machine_busy,
-        granted: last.granted,
-        min_weight: last.min_weight,
-        sizes_itself: last.sizes_itself,
-        uses: last.uses.clone(),
-        limits: last.limits.clone(),
-        exit_code: last.exit_code,
-        result,
-    }
 }
 
 /// How the weights of checks running at once stacked up over time.
@@ -280,15 +89,15 @@ pub struct Overlap {
 /// Replays the checks whose run time is known, twice: as demanded and as run.
 /// The time a task's leftover processes kept its slot is not known, so it is
 /// not counted.
-pub fn overlap(checks: &[Check], capacity: u32) -> Overlap {
-    let ran: Vec<(&Check, u64)> = checks.iter().filter_map(|c| Some((c, c.run_ms?))).collect();
+pub fn overlap(checks: &[Record], capacity: u32) -> Overlap {
+    let ran: Vec<(&Record, u64)> = checks.iter().filter_map(|c| Some((c, c.run_ms?))).collect();
     let demand = ran
         .iter()
         .map(|&(c, run)| (c.queued_at, c.queued_at + run, c.weight));
     // What each held: its weight, or the fewer cores it started with.
     let in_use = ran.iter().map(|&(c, run)| {
         let start = c.queued_at + c.wait_ms;
-        (start, start + run, c.granted.unwrap_or(c.weight))
+        (start, start + run, c.cores())
     });
     Overlap {
         demand: stacking(demand, capacity),
@@ -345,8 +154,8 @@ pub struct Options<'a> {
 
 /// The checks `options` keep, and those of them stopped with `loadmaster
 /// cancel`, which are left out of the counts.
-fn selected(entries: &[Entry], options: &Options) -> (Vec<Check>, Vec<Check>) {
-    let (canceled, checks): (Vec<Check>, Vec<Check>) = checks(entries)
+fn selected(records: Vec<Record>, options: &Options) -> (Vec<Record>, Vec<Record>) {
+    let (canceled, checks): (Vec<Record>, Vec<Record>) = history::checks(records)
         .into_iter()
         .filter(|c| options.since.is_none_or(|since| c.queued_at >= since))
         .filter(|c| options.until.is_none_or(|until| c.queued_at < until))
@@ -356,13 +165,13 @@ fn selected(entries: &[Entry], options: &Options) -> (Vec<Check>, Vec<Check>) {
                 .args
                 .is_none_or(|text| c.args.iter().any(|a| a.contains(text)))
         })
-        .partition(|c| c.result == CheckResult::Canceled);
+        .partition(|c| c.result() == CheckResult::Canceled);
     (checks, canceled)
 }
 
 /// Measure-only first: it is the baseline to compare against.
-fn sections(checks: Vec<Check>) -> BTreeMap<(bool, u32), Vec<Check>> {
-    let mut sections: BTreeMap<(bool, u32), Vec<Check>> = BTreeMap::new();
+fn sections(checks: Vec<Record>) -> BTreeMap<(bool, u32), Vec<Record>> {
+    let mut sections: BTreeMap<(bool, u32), Vec<Record>> = BTreeMap::new();
     for check in checks {
         sections
             .entry((!check.measure_only, check.capacity))
@@ -373,9 +182,9 @@ fn sections(checks: Vec<Check>) -> BTreeMap<(bool, u32), Vec<Check>> {
 }
 
 /// The report as JSON, for tools: what the text says, as data.
-pub fn json(entries: &[Entry], options: &Options) -> serde_json::Value {
+pub fn json(records: Vec<Record>, options: &Options) -> serde_json::Value {
     use serde_json::json;
-    let (checks, canceled) = selected(entries, options);
+    let (checks, canceled) = selected(records, options);
     let sections: Vec<serde_json::Value> = sections(checks)
         .iter()
         .map(|((admission, capacity), checks)| {
@@ -387,7 +196,7 @@ pub fn json(entries: &[Entry], options: &Options) -> serde_json::Value {
                 "capacity": capacity,
                 "checks": checks.len(),
                 "from_ms": checks.iter().map(|c| c.queued_at).min(),
-                "to_ms": checks.iter().map(Check::end).max(),
+                "to_ms": checks.iter().map(Record::ended_at).max(),
                 "demand": {"over_capacity": share(o.demand), "peak": o.demand.peak},
                 "in_use": {"over_capacity": share(o.in_use), "peak": o.in_use.peak},
                 "load_average": {"median": percentile(&loads, 0.5), "p90": percentile(&loads, 0.9)},
@@ -424,8 +233,8 @@ pub fn json(entries: &[Entry], options: &Options) -> serde_json::Value {
 }
 
 /// The whole report, as printed by `loadmaster report`.
-pub fn render(entries: &[Entry], options: &Options) -> String {
-    let (checks, canceled) = selected(entries, options);
+pub fn render(records: Vec<Record>, options: &Options) -> String {
+    let (checks, canceled) = selected(records, options);
     let mut out = format!("history: {}\n", options.source.display());
     match (options.since, options.until) {
         (Some(since), Some(until)) => {
@@ -527,7 +336,7 @@ struct Flags {
 fn section(
     measure_only: bool,
     capacity: u32,
-    checks: &[Check],
+    checks: &[Record],
     cpus: Option<usize>,
 ) -> (String, Flags) {
     let mode = if measure_only {
@@ -536,7 +345,7 @@ fn section(
         "admission"
     };
     let first = checks.iter().map(|c| c.queued_at).min().unwrap_or(0);
-    let last = checks.iter().map(Check::end).max().unwrap_or(0);
+    let last = checks.iter().map(Record::ended_at).max().unwrap_or(0);
     let mut out = format!(
         "== {mode} (capacity {capacity}): {} check(s), {} to {}\n",
         checks.len(),
@@ -575,13 +384,13 @@ fn section(
 /// How many of the checks that failed or were killed ran while the machine's
 /// CPUs were nearly all busy, inside the queue or outside it: those may have
 /// failed from the load rather than the code.
-fn saturated_line(checks: &[Check], cpus: Option<usize>) -> String {
+fn saturated_line(checks: &[Record], cpus: Option<usize>) -> String {
     let Some(cpus) = cpus else {
         return String::new();
     };
-    let bad: Vec<&Check> = checks
+    let bad: Vec<&Record> = checks
         .iter()
-        .filter(|c| matches!(c.result, CheckResult::Failed | CheckResult::Killed))
+        .filter(|c| matches!(c.result(), CheckResult::Failed | CheckResult::Killed))
         .filter(|c| c.machine_busy.is_some())
         .collect();
     if bad.is_empty() {
@@ -638,8 +447,8 @@ pub struct Row {
 
 /// The rows of `checks`, one per setting of a task: during a switch-over,
 /// old branches run it with another weight or other resources.
-pub fn rows(checks: &[Check]) -> Vec<Row> {
-    let mut by_task: BTreeMap<Setting, Vec<&Check>> = BTreeMap::new();
+pub fn rows(checks: &[Record]) -> Vec<Row> {
+    let mut by_task: BTreeMap<Setting, Vec<&Record>> = BTreeMap::new();
     for check in checks {
         by_task
             .entry((&check.task, check.weight, check.min_weight, &check.uses))
@@ -649,12 +458,11 @@ pub fn rows(checks: &[Check]) -> Vec<Row> {
     by_task
         .into_iter()
         .map(|((task, weight, min_weight, uses), checks)| {
-            let count = |result| checks.iter().filter(|c| c.result == result).count();
-            let passed = || checks.iter().filter(|c| c.result == CheckResult::Passed);
+            let count = |result| checks.iter().filter(|c| c.result() == result).count();
+            let passed = || checks.iter().filter(|c| c.result() == CheckResult::Passed);
             let runs: Vec<u64> = passed().filter_map(|c| c.run_ms).collect();
             let measured: Vec<(f64, u32)> = passed()
-                .filter_map(|c| Some((c.cpu_ms?, c.run_ms.filter(|&run| run > 0)?, c)))
-                .map(|(cpu, run, c)| (cpu as f64 / run as f64, c.granted.unwrap_or(c.weight)))
+                .filter_map(|c| Some((c.cores_busy()?, c.cores())))
                 .collect();
             let cores: Vec<f64> = measured.iter().map(|&(cores, _)| cores).collect();
             let cores_p90 = percentile(&cores, 0.9);
@@ -691,7 +499,7 @@ pub fn rows(checks: &[Check]) -> Vec<Row> {
 }
 
 /// The per-task table, and what it flags.
-fn task_table(checks: &[Check]) -> (String, Flags) {
+fn task_table(checks: &[Record]) -> (String, Flags) {
     let header = [
         "TASK",
         "WEIGHT",
@@ -927,59 +735,34 @@ pub fn format_time(unix_ms: u64) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::history::Outcome;
 
-    /// A passed check of weight `weight` that ran `run_ms` using `cpu_ms`.
-    pub(crate) fn check_for_tune(weight: u32, run_ms: u64, cpu_ms: u64) -> Check {
-        let entry = Entry {
-            run_ms: Some(run_ms),
-            cpu_ms: Some(cpu_ms),
-            weight,
-            ok: Some(true),
-            exit_code: Some(0),
-            ..entry(1, "test", Outcome::Exited, 0, 0)
-        };
-        checks(&[entry]).remove(0)
+    fn render(records: &[Record], options: &Options) -> String {
+        super::render(records.to_vec(), options)
     }
 
-    fn entry(job: i64, task: &str, outcome: Outcome, queued_at: u64, wait_ms: u64) -> Entry {
-        Entry {
+    fn record(job: i64, outcome: Outcome, queued_at: u64, wait_ms: u64) -> Record {
+        Record {
             job,
-            task: task.to_owned(),
+            task: "test".to_owned(),
             weight: 4,
-            dir: "/src/app-wt1".to_owned(),
-            checkout: None,
-            workload: None,
-            args: Vec::new(),
             capacity: 8,
-            measure_only: false,
+            dir: "/src/app-wt1".to_owned(),
             outcome,
             queued_at,
             wait_ms,
-            run_ms: None,
-            cpu_ms: None,
-            load: None,
-            machine_busy: None,
-            signal: None,
-            exit_code: None,
-            started: None,
-            ok: None,
-            stopped: false,
-            granted: None,
-            min_weight: None,
-            sizes_itself: false,
-            uses: BTreeMap::new(),
-            limits: BTreeMap::new(),
+            ..Record::default()
         }
     }
 
-    fn exited(job: i64, queued_at: u64, wait_ms: u64, run_ms: u64, code: i32) -> Entry {
-        Entry {
+    fn exited(job: i64, queued_at: u64, wait_ms: u64, run_ms: u64, code: i32) -> Record {
+        Record {
             run_ms: Some(run_ms),
             exit_code: Some(code),
             ok: Some(code == 0),
-            ..entry(job, "test", Outcome::Exited, queued_at, wait_ms)
+            ..record(job, Outcome::Exited, queued_at, wait_ms)
         }
     }
 
@@ -996,127 +779,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rerun_after_giving_up_joins_the_first_attempt() {
-        let entries = [
-            entry(1, "test", Outcome::GaveUp, 1_000, 600),
-            exited(2, 1_200, 0, 50, 0),
-            // Re-run 400 ms after giving up, starts 300 ms later.
-            exited(1, 2_000, 300, 500, 0),
-        ];
-        let checks = checks(&entries);
-        assert_eq!(checks.len(), 2);
-        assert_eq!(checks[1].queued_at, 1_000);
-        assert_eq!(checks[1].wait_ms, 1_300);
-        assert_eq!(checks[1].run_ms, Some(500));
-        assert_eq!(checks[1].result, CheckResult::Passed);
-    }
-
-    #[test]
-    fn an_abandoned_check_ends_with_its_last_attempt() {
-        let entries = [
-            entry(1, "test", Outcome::GaveUp, 0, 60_000),
-            entry(1, "test", Outcome::GaveUp, 100_000, 60_000),
-        ];
-        let checks = checks(&entries);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].wait_ms, 160_000);
-        assert_eq!(checks[0].result, CheckResult::LeftLine);
-    }
-
-    #[test]
-    fn a_lost_rerun_joins_its_earlier_attempts() {
-        // Gave up twice, then the resumed run's loadmaster was killed; the
-        // lost record carries the time the job first got in line.
-        let entries = [
-            entry(1, "test", Outcome::GaveUp, 0, 60_000),
-            entry(1, "test", Outcome::GaveUp, 100_000, 60_000),
-            entry(1, "test", Outcome::Lost, 0, 250_000),
-        ];
-        let checks = checks(&entries);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].wait_ms, 250_000);
-        assert_eq!(checks[0].result, CheckResult::Killed);
-    }
-
-    #[test]
-    fn only_the_same_command_from_the_same_directory_resumes() {
-        let elsewhere = Entry {
-            dir: "/src/other".to_owned(),
-            ..exited(1, 2_000, 0, 10, 0)
-        };
-        let other_args = Entry {
-            args: vec!["b".to_owned()],
-            ..exited(1, 2_000, 0, 10, 0)
-        };
-        for next in [elsewhere, other_args] {
-            let checks = checks(&[entry(1, "test", Outcome::GaveUp, 0, 1_000), next]);
-            assert_eq!(checks.len(), 2);
-        }
-    }
-
-    #[test]
-    fn a_reused_job_id_is_not_taken_for_a_rerun() {
-        // Gave up, never resumed; the database was recreated and job 1 is new.
-        let day = 86_400_000;
-        let checks = checks(&[
-            entry(1, "test", Outcome::GaveUp, 0, 1_000),
-            exited(1, day, 0, 10, 0),
-            exited(1, 2 * day, 0, 10, 1),
-        ]);
-        let summary: Vec<(u64, CheckResult)> =
-            checks.iter().map(|c| (c.wait_ms, c.result)).collect();
-        use CheckResult::*;
-        assert_eq!(summary, [(1_000, LeftLine), (0, Passed), (0, Failed)]);
-    }
-
-    #[test]
-    fn canceled_checks_are_marked_by_the_cancel_record() {
-        let canceled = |job, queued_at| entry(job, "test", Outcome::Canceled, queued_at, 0);
-        let entries = [
-            // Logged by `cancel` before or after the run's own record, with
-            // the time the queue recorded, a little after the run's.
-            canceled(1, 1_050),
-            entry(1, "test", Outcome::Interrupted, 1_000, 500),
-            exited(2, 2_000, 0, 10, 143),
-            canceled(2, 2_020),
-            // A parked place, dropped.
-            entry(3, "test", Outcome::GaveUp, 3_000, 60_000),
-            canceled(3, 3_000),
-            // The same ID long after: the database was recreated.
-            exited(1, 10_000_000, 0, 10, 0),
-            // And soon after, for another task.
-            exited(4, 20_000_000, 0, 10, 1),
-            entry(4, "lint", Outcome::Canceled, 20_000_000, 0),
-        ];
-        let results: Vec<CheckResult> = checks(&entries).iter().map(|c| c.result).collect();
-        assert_eq!(
-            results,
-            [
-                CheckResult::Canceled,
-                CheckResult::Canceled,
-                CheckResult::Passed,
-                CheckResult::Failed,
-                CheckResult::Canceled,
-            ]
+    fn canceled_checks_are_left_out() {
+        let text = render(
+            &[
+                exited(1, 0, 0, 10, 143),
+                record(1, Outcome::Canceled, 0, 0),
+                exited(2, 0, 0, 10, 0),
+            ],
+            &options(),
         );
-        let out = render(&entries, &options());
         assert!(
-            out.contains("left out 3 check(s) stopped with `loadmaster cancel`\n"),
-            "{out}"
+            text.contains("left out 1 check(s) stopped with `loadmaster cancel`\n"),
+            "{text}"
         );
-        assert!(out.contains(": 2 check(s), "), "{out}");
+        assert!(text.contains(": 1 check(s), "), "{text}");
     }
 
     #[test]
     fn failures_on_a_saturated_machine_are_counted() {
-        let busy = |entry: Entry, busy| Entry {
+        let busy = |entry: Record, busy| Record {
             machine_busy: Some(busy),
             ..entry
         };
         let entries = [
             busy(exited(1, 0, 0, 10, 1), 13.5),
             busy(exited(2, 0, 0, 10, 1), 5.0),
-            Entry {
+            Record {
                 signal: Some(15),
                 ok: None,
                 ..busy(exited(3, 0, 0, 10, 143), 14.0)
@@ -1144,87 +832,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn results_are_classified() {
-        let by_signal = Entry {
-            signal: Some(15),
-            ok: None,
-            ..exited(3, 0, 0, 10, 143)
-        };
-        let entries = [
-            exited(1, 0, 0, 10, 0),
-            exited(2, 0, 0, 10, 1),
-            by_signal,
-            // A task may exit with 143 on its own.
-            exited(5, 0, 0, 10, 143),
-            entry(6, "test", Outcome::Interrupted, 0, 10),
-            Entry {
-                started: Some(true),
-                ..entry(8, "test", Outcome::Lost, 0, 10)
-            },
-            Entry {
-                started: Some(false),
-                ..entry(9, "test", Outcome::Lost, 0, 10)
-            },
-            entry(10, "test", Outcome::SpawnFailed, 0, 0),
-            entry(11, "test", Outcome::Error, 0, 0),
-            // Gave up and was not re-run.
-            entry(12, "test", Outcome::GaveUp, 0, 10),
-        ];
-        let results: Vec<CheckResult> = checks(&entries).iter().map(|c| c.result).collect();
-        use CheckResult::*;
-        assert_eq!(
-            results,
-            [
-                Passed, Failed, Killed, Failed, LeftLine, Killed, LeftLine, NotRun, NotRun,
-                LeftLine
-            ]
-        );
-    }
-
-    #[test]
-    fn a_task_that_exits_on_its_own_after_a_stop_request_was_stopped() {
-        // Playwright, given its stop signal (SIGINT), cleans up and exits
-        // with 130: stopped as by a timeout, not failed.
-        let stopped = |ok| Entry {
-            stopped: true,
-            ok: Some(ok),
-            ..exited(1, 0, 0, 10, 130)
-        };
-        let results: Vec<CheckResult> = checks(&[stopped(false)])
-            .iter()
-            .chain(&checks(&[Entry {
-                job: 2,
-                ..stopped(true)
-            }]))
-            .map(|c| c.result)
-            .collect();
-        assert_eq!(results, [CheckResult::Killed, CheckResult::Passed]);
-    }
-
-    #[test]
-    fn a_task_can_count_other_exit_codes_as_passed() {
-        // A check that reports "differences found" with exit code 2.
-        let with_ok = |job, code, ok| Entry {
-            ok,
-            ..exited(job, 0, 0, 10, code)
-        };
-        let results: Vec<CheckResult> = checks(&[
-            with_ok(1, 2, Some(true)),
-            with_ok(2, 2, Some(false)),
-            with_ok(3, 0, Some(false)),
-        ])
-        .iter()
-        .map(|c| c.result)
-        .collect();
-        use CheckResult::*;
-        assert_eq!(results, [Passed, Failed, Failed]);
-    }
-
-    #[test]
     fn rows_are_split_by_weight_and_resources() {
         // During a switch-over, old branches run the same task with another
         // weight or without the resource; each setting gets its own row.
-        let with = |job, weight, uses: &[(&str, u32)]| Entry {
+        let with = |job, weight, uses: &[(&str, u32)]| Record {
             weight,
             uses: uses.iter().map(|&(n, a)| (n.to_owned(), a)).collect(),
             ..exited(job, 0, 0, 10, 0)
@@ -1265,7 +876,7 @@ pub(crate) mod tests {
     #[test]
     fn overlap_compares_demand_with_what_ran() {
         // Three weight-4 checks asked at once with capacity 8: one waited.
-        let checks = checks(&[
+        let checks = history::checks(vec![
             exited(1, 0, 0, 1_000, 0),
             exited(2, 0, 0, 1_000, 0),
             exited(3, 0, 1_000, 1_000, 0),
@@ -1293,13 +904,13 @@ pub(crate) mod tests {
     fn what_is_in_use_is_what_each_started_with() {
         // Started with 2 of its 8 cores, beside a check of 6: 8 held, though
         // 14 were asked for.
-        let checks = checks(&[
-            Entry {
+        let checks = history::checks(vec![
+            Record {
                 weight: 8,
                 granted: Some(2),
                 ..exited(1, 0, 0, 1_000, 0)
             },
-            Entry {
+            Record {
                 weight: 6,
                 ..exited(2, 0, 0, 1_000, 0)
             },
@@ -1312,11 +923,11 @@ pub(crate) mod tests {
     fn measure_only_reports_what_really_ran_at_once() {
         // Got in line apart, but started together.
         let checks = [
-            Entry {
+            Record {
                 measure_only: true,
                 ..exited(1, 0, 200, 80, 0)
             },
-            Entry {
+            Record {
                 measure_only: true,
                 ..exited(2, 100, 100, 80, 0)
             },
@@ -1326,7 +937,7 @@ pub(crate) mod tests {
             text.contains("weight in use: above capacity 0% of the time checks ran, peak 8"),
             "{text}"
         );
-        let o = overlap(&self::checks(&checks), 4);
+        let o = overlap(&checks, 4);
         assert_eq!(o.in_use.over_ms, 80);
         assert_eq!(o.demand.peak, 4);
     }
@@ -1341,12 +952,12 @@ pub(crate) mod tests {
 
     #[test]
     fn render_separates_measure_only_from_admission() {
-        let baseline = Entry {
+        let baseline = Record {
             measure_only: true,
             load: Some(20.0),
             ..exited(1, 0, 0, 30_000, 1)
         };
-        let admitted = Entry {
+        let admitted = Record {
             cpu_ms: Some(38_000),
             ..exited(2, 100_000, 5_000, 10_000, 0)
         };
@@ -1388,17 +999,17 @@ pub(crate) mod tests {
 
     #[test]
     fn runs_that_use_more_cores_than_the_weight_are_flagged() {
-        let run = |job, cpu_ms| Entry {
+        let run = |job, cpu_ms| Record {
             cpu_ms: Some(cpu_ms),
             ..exited(job, 0, 0, 10_000, 0)
         };
-        let cells = |entries: &[Entry]| -> Vec<String> {
+        let cells = |entries: &[Record]| -> Vec<String> {
             let text = render(entries, &options());
             let row = text.lines().find(|l| l.starts_with("test ")).unwrap();
             row.split_whitespace().map(String::from).collect()
         };
         // Weight 4; most runs keep about 4 cores busy, one in ten keeps 6.
-        let mut entries: Vec<Entry> = (1..=9).map(|job| run(job, 40_000)).collect();
+        let mut entries: Vec<Record> = (1..=9).map(|job| run(job, 40_000)).collect();
         entries.push(run(10, 60_000));
         assert_eq!(cells(&entries)[3..5], ["4.0", "4.0"]);
         entries.push(run(11, 60_000));
@@ -1412,7 +1023,7 @@ pub(crate) mod tests {
             "{text}"
         );
         // Within a fifth of the weight: no flag.
-        let close: Vec<Entry> = (1..=10).map(|job| run(job, 46_000)).collect();
+        let close: Vec<Record> = (1..=10).map(|job| run(job, 46_000)).collect();
         assert_eq!(cells(&close)[4], "4.6");
         assert!(!render(&close, &options()).contains("!:"));
     }
@@ -1421,7 +1032,7 @@ pub(crate) mod tests {
     fn runs_that_use_more_cores_than_they_got_are_counted() {
         // Weight 4: one run got 4 cores and used 4, two got 2 while CPU was
         // busy outside the queue and used 4 all the same; one used 6 of 4.
-        let run = |job, cpu_ms, granted| Entry {
+        let run = |job, cpu_ms, granted| Record {
             cpu_ms: Some(cpu_ms),
             granted,
             ..exited(job, 0, 0, 10_000, 0)
@@ -1448,7 +1059,7 @@ pub(crate) mod tests {
         let text = render(
             &[
                 exited(1, 0, 0, 10, 0),
-                entry(2, "test", Outcome::Interrupted, 0, 60_000),
+                record(2, Outcome::Interrupted, 0, 60_000),
             ],
             &options(),
         );
@@ -1458,7 +1069,7 @@ pub(crate) mod tests {
 
     #[test]
     fn filters_by_time_and_directory() {
-        let other = Entry {
+        let other = Record {
             dir: "/src/other".to_owned(),
             ..exited(2, 9_000, 0, 10, 0)
         };
@@ -1489,7 +1100,7 @@ pub(crate) mod tests {
         );
         assert!(text.contains("directories containing `app-wt`"), "{text}");
         assert!(text.contains("1 check(s)"), "{text}");
-        let tried = Entry {
+        let tried = Record {
             args: vec!["--maxWorkers=4".to_owned()],
             ..exited(3, 9_000, 0, 10, 0)
         };
