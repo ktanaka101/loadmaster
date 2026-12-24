@@ -54,8 +54,8 @@ terminal.
   permissions. Nor does it ask for a change that is not needed: a repository
   whose own commands go through loadmaster (`loadmaster run` or `held` in
   `package.json`, a `Makefile` and the like) needs no instruction line, since
-  an agent that runs them is in the queue without knowing (clew's are;
-  0.16.0 still told it to add the line).
+  an agent that runs them is in the queue without knowing (0.16.0 still
+  told such a repository to add the line).
 - **`tune` is a scenario, not a recommendation to act on blindly.** It
   replays this machine's history through the admission rule itself, with
   the current settings, with measured weights, and with an agent's own
@@ -94,8 +94,8 @@ terminal.
   repository. Records of 0.15 and before have no workload, and are matched
   where their checkout still exists; those of deleted worktrees are not.
   A `tune --dir TEXT` that took every record from a matching path for the
-  repository's was asked for (clew deletes a worktree with each merge, so
-  149 of its 4352 checks were matched) and not added: in `report`, `--dir`
+  repository's was asked for (where a worktree is deleted with each merge,
+  few of the checks are matched) and not added: in `report`, `--dir`
   narrows what is counted, while here it would claim checks, those of any
   repository whose path holds the text too, and the need passes within days
   as 0.16's records, which carry their workload, build up.
@@ -180,7 +180,7 @@ says so on stderr, naming the processes in the group, and `status` lists the
 job as lingering, with them. A job is orphaned only while its task's command
 still runs without its loadmaster: the two used to share that name, and with
 it the explanation that loadmaster was gone, which did not say what held the
-slot of a job whose command had exited (clew, 0.10.0). Most daemons
+slot of a job whose command had exited (real use, 0.10.0). Most daemons
 (Gradle, sccache, ...) start their own session and are not affected.
 
 Processes that start a session of their own leave the group, and with it
@@ -196,7 +196,7 @@ them to go with it. The look before a signal is for the process started
 since the last look, which only its parent leads to, when the signal ends
 that parent: a Playwright run canceled a moment after it started its
 `webServer` exited on SIGTERM before the next look, and the server it left
-was not named (clew, 0.9.0). A look over 100 processes
+was not named (real use, 0.9.0). A look over 100 processes
 takes about a millisecond (macOS and Linux, measured), during which signals
 wait. Each process is checked by its start time and each child by its
 parent, so a PID handed out again meanwhile is not taken for one of them. It does not stop them or
@@ -402,10 +402,10 @@ before), and a version that changed either started a new file: during an
 upgrade, or for as long as an agent ran an older version (pinned by a
 project's tool versions, say), two queues admitted jobs without counting each
 other's, and the machine and its resources were used beyond their capacity.
-Beyond a resource's capacity is not only slower: two at a time for their
-ports, clew's end-to-end tests would have started a third and a fourth during
+Beyond a resource's capacity is not only slower: end-to-end tests limited to
+two at a time for their ports would have started a third and a fourth during
 an upgrade. Upgrading safely meant asking every other agent to wait until the
-old file was empty, which a Codex session cannot be asked (clew, 0.12).
+old file was empty, which a Codex session cannot be asked (real use, 0.12).
 
 So from 0.12 on the file stays `queue-v4.db`, and the database says what it
 holds: its layout (`PRAGMA user_version`) and the admission protocol its
@@ -455,8 +455,8 @@ the jobs of 0.12 to 0.14, which those admit by their rule, and `status` says
 what the first run of 0.15 would do. Nothing of 0.15 runs before the move, so
 waiting for a run to start it costs nothing; 0.15.0 closed the queue on
 opening it, so that looking at it with `mise exec ...@0.15.0 -- loadmaster
-status` before upgrading made every run of the older agents fail (found by
-clew). Making the move a command of its own was rejected: an upgrade that
+status` before upgrading made every run of the older agents fail (found in
+real use). Making the move a command of its own was rejected: an upgrade that
 forgot it would leave the runs of 0.15 waiting for good.
 
 A move that never paused was rejected (Codex): 0.15 admitting its jobs by
@@ -607,8 +607,8 @@ start with what is left cut the mean time from getting in line to the end by
 say whether it may: it must size its workers by `LOADMASTER_WEIGHT`, or it
 runs all of them on fewer cores, and one that holds a scarce resource (a
 browser, a database) holds it longer with fewer cores, which can keep others
-waiting longer than it gains. clew's tasks read `LOADMASTER_WEIGHT` nowhere,
-and its unit runs and UI captures hold an exclusive resource. So a task
+waiting longer than it gains. In real use no task read `LOADMASTER_WEIGHT`,
+and unit runs and UI captures held an exclusive resource. So a task
 consents with `min_weight`, the fewest cores it may start with; without it, it
 starts with its weight. Exempting tasks that use a resource from the rule was
 rejected (Codex): a generous resource and a scarce one differ, and that is the
@@ -645,7 +645,7 @@ times and stayed too cautious wherever the order of the line mattered: units
 waiting in turn for the browser a long UI capture held set aside cores that
 only a later end would give them, and a second capture waiting behind the
 first, short of CPU, held back every job behind it, though each could only
-start once the run ahead of it ended and freed its cores (clew, 0.9 to
+start once the run ahead of it ended and freed its cores (real use, 0.9 to
 0.11). The rule now checks the condition the set-asides stood for. Run times
 are still not used: a backfill that lets a job behind start when it is
 expected to end in time breaks the guarantee whenever the estimate is wrong.
@@ -727,10 +727,10 @@ judges the queue a file describes (a `status --json` captured from a real
 queue, changed by hand) by the same function `run` and `status` use, with the
 CPU busy outside the queue the file gives, and says what would start, with how
 many cores, and why the rest wait. It answers a question about the rule, not
-about run times. clew asked for it after checking admission in a state
-directory of its own: with adapting on, the real queue's jobs and the rest of
-the machine counted as outside, the limit fell to 2 cores and the check showed
-nothing; with adapting off, it missed what only happens with adapting on
+about run times. It was asked for after an agent checked admission in a
+separate state directory: with adapting on, the real queue's jobs and the rest
+of the machine counted as outside, the limit fell to 2 cores and the check
+showed nothing; with adapting off, it missed what only happens with adapting on
 (0.11's count of a job ahead not started as one core). Pinning the measurement
 with an environment variable was rejected (Codex): the measurement is a row
 that every process of a queue shares and smooths, so one process's pinned
@@ -739,8 +739,8 @@ isolates the accounting, not the machine.
 
 ## Status as JSON
 
-Tools read the queue too. clew's list of the pull requests whose checks were
-in line parsed the table `status` prints, and stopped working the day a new
+Tools read the queue too. A user's script that listed whose checks were in
+line parsed the table `status` prints, and stopped working the day a new
 state (`lingering`) appeared in it (0.11). The table is for people and keeps
 changing with the explanations, so `status --json` prints the same information
 in a format of its own, with a `format` number, documented in the README. Why
@@ -756,17 +756,17 @@ value of `state`, `need` or `reason` are a new format. The values of those
 three are closed, so that a tool need not guess what an unknown state means;
 texts may change in any release.
 
-clew mapped each state to the field its time was in (`enqueued_at_ms` for a
-waiting job, and so on), and had to follow each new state. `state_since_ms`
-gives when the job entered the state shown, as the table's FOR column counts
-it, and only a time that was seen: when it got in line or resumed its place,
-parked, started, or was handed over to its task's process group. A job left
-orphaned by a `loadmaster` that died got there at a time nobody saw, so its
-time is `null`, as is that of a job that waited from before 0.14 (it may have
-resumed). Before, a resumed job's FOR counted from when it first got in line,
-and an orphaned one's from when it started. The database records the time by
-triggers, so that the writers of 0.12 and 0.13, which share the queue and know
-nothing of it, keep it as well.
+That script mapped each state to the field its time was in (`enqueued_at_ms`
+for a waiting job, and so on), and had to follow each new state.
+`state_since_ms` gives when the job entered the state shown, as the table's FOR
+column counts it, and only a time that was seen: when it got in line or resumed
+its place, parked, started, or was handed over to its task's process group. A
+job left orphaned by a `loadmaster` that died got there at a time nobody saw,
+so its time is `null`, as is that of a job that waited from before 0.14 (it may
+have resumed). Before, a resumed job's FOR counted from when it first got in
+line, and an orphaned one's from when it started. The database records the time
+by triggers, so that the writers of 0.12 and 0.13, which share the queue and
+know nothing of it, keep it as well.
 
 `status --json` is also the input of `check --scenario`, which judges the
 queue a file describes by the admission rule (see [Why a job
@@ -893,15 +893,14 @@ limit, was not taken, for three reasons this design answers:
   measuring, through a row in the queue database that stands for 3 seconds. What the running jobs were granted counts as the
   queue's own; the rest is outside, including what a job uses beyond its
   grant, since those cores are busy too. `status` therefore calls it the CPU
-  busy beyond what running jobs got. Telling the two apart was asked for
-  (clew), to see whether to raise a weight or bring the outside work into
-  the queue; that would take each job's process tree measured over the same
-  quarter second, with what its finished processes used (the children's
-  times in `/proc` on Linux, from `proc_pid_rusage` on macOS), for a number
-  that is only shown. The live processes' times alone would miss the
-  compilers and test workers that come and go, and count what they used as
-  outside. `report` shows each task's cores busy against its weight, which
-  answers the question.
+  busy beyond what running jobs got. Telling the two apart was asked for, to
+  see whether to raise a weight or bring the outside work into the queue; that
+  would take each job's process tree measured over the same quarter second,
+  with what its finished processes used (the children's times in `/proc` on
+  Linux, from `proc_pid_rusage` on macOS), for a number that is only shown. The
+  live processes' times alone would miss the compilers and test workers that
+  come and go, and count what they used as outside. `report` shows each task's
+  cores busy against its weight, which answers the question.
 - A limit on it lets work outside the line delay every job indefinitely.
   Instead the outside load beyond the cores the capacity leaves free lowers
   the CPU limit of the jobs that start, down to their `min_weight` (a job
@@ -928,13 +927,13 @@ cores it does not take. The task learns what it got from `LOADMASTER_WEIGHT`,
 so one that sizes its workers by it runs fewer of them, which is what keeps
 a single heavy check from timing out next to a game. Before 0.15 every job
 could get as few as one core this way, whether its task read
-`LOADMASTER_WEIGHT` or not: clew's ran all their workers on the fewer cores
-anyway (the report's OVER column shows that). Now a task without `min_weight`
-is never given fewer than its weight. `adapt_to_outside_cpu = false` in the
-machine config turns the throttle off; each job records the setting it got in
-line with, as it does its capacity. GPU and memory are not measured:
-there is no portable, unprivileged way to read either per machine, and CPU is
-what checks contend for most.
+`LOADMASTER_WEIGHT` or not: tasks that ignored it ran all their workers on the
+fewer cores anyway (the report's OVER column shows that). Now a task without
+`min_weight` is never given fewer than its weight. `adapt_to_outside_cpu =
+false` in the machine config turns the throttle off; each job records the
+setting it got in line with, as it does its capacity. GPU and memory are not
+measured: there is no portable, unprivileged way to read either per machine,
+and CPU is what checks contend for most.
 
 **Waiting out the load after a failure it may have caused.** The first job
 in line starts with at least its `min_weight` (else its weight) however busy
@@ -1275,8 +1274,8 @@ so users need a way to find out from their own use.
   the first real use, while the load average peaked); a P90 above 1.2 times
   the weight is marked with `!`. That compares with the weight, not with
   what each run got: a run that got fewer cores while CPU was busy outside
-  the queue and used its whole weight anyway passed unseen (Codex), and clew's
-  tasks, which none of them read `LOADMASTER_WEIGHT`, did just that. OVER
+  the queue and used its whole weight anyway passed unseen (Codex), and in
+  real use, tasks that do not read `LOADMASTER_WEIGHT` did just that. OVER
   counts the passed runs that kept more than 1.2 times the cores they got
   busy, each against its own grant.
 - **Demand** replays the checks as if each had started the moment it got in
@@ -1297,8 +1296,8 @@ so users need a way to find out from their own use.
   Arguments do not make rows of their own: they are free text, rows would
   split into samples too small to read, and a run's setting is what it
   declared. `--args TEXT` keeps only checks with an extra argument that
-  contains TEXT, to look at the runs that tried a flag (clew ran `unit` with
-  `--maxWorkers=4` at weight 2, and its row rightly got `!`).
+  contains TEXT, to look at the runs that tried a flag (`unit`, of weight 2,
+  run with `--maxWorkers=4`: its row rightly got `!`).
 - **Periods**: `--since` and `--until` take a time ago or a local time, and
   keep the checks that got in line in between, so the time around a change of
   settings can be compared directly. A day that does not exist (February 30)

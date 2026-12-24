@@ -256,7 +256,7 @@ fn a_check_starts_beside_one_waiting_for_what_a_long_run_holds() {
     // A UI capture holds the one browser, and a unit run waits for it: the
     // unit run can only start once the capture ends, which frees its 5 cores,
     // so it sets none aside meanwhile, and the lint behind it starts at once
-    // in the 3 left of 8 (clew, 0.9.0: the lint used to wait for the capture).
+    // in the 3 left of 8 (in 0.9.0 the lint waited for the capture).
     let probe = Sandbox::new(8, "");
     let tasks = "[resources.browser]\ncapacity = 1\n\n".to_owned()
         + &sh_task("ui", 5, &probe.hold_script("ui"))

@@ -27,7 +27,7 @@ python3 -I summarize.py baseline,mine p5-h4-crowd  # status output per run
 
 ## Method
 
-1. **Pick problems from real use:** they came from transcripts of the first real user's agents (clew, 39 sessions, 331 loadmaster outputs on 0.14 to 0.16) and loadmaster's history (5,136 runs). Ranked by how often each happened and what it cost.
+1. **Pick problems from real use:** they came from transcripts of the first real user's agents (on 0.14 to 0.16) and loadmaster's history. Ranked by how often each happened and what it cost.
 2. **Fix the bar first:** for each problem, one scenario to design with (E) and one held out (H), plus thresholds fixed before any change.
 3. **Change by one principle:** loadmaster does what it can act on itself, and tells the agent only what that agent can act on, when it can.
 4. **Judge on the hold-outs:** a hold-out seen while designing is spent; write new ones for new work.
@@ -48,7 +48,7 @@ Baseline is 0.16.1. Medians of 3 runs per agent, claude / codex.
 
 - **P5 took three tries:** the first two failed their hold-outs (p5-h-worktree, p5-h3), as agents ran `status --all` after a list that did not say behind which jobs theirs waited. Its bar changed after p5-h3, from total tool output to `status` output, since the guide alone is 58% of the claude baseline. The new bar was fixed before p5-h4 was written and judged once.
 - **The hold-outs were not blind:** they were written by the same agent that designed the changes.
-- **Not reproduced:** agents building their own loops to watch the load, seen in clew, did not show up in these short sessions. Instead they found the cause and handed the wait back to their user.
+- **Not reproduced:** agents building their own loops to watch the load, seen in real use, did not show up in these short sessions. Instead they found the cause and handed the wait back to their user.
 
 ## Combined run on main
 

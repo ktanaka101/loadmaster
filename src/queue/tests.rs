@@ -984,7 +984,7 @@ fn a_job_short_of_a_resource_waits_for_it_alone() {
 fn a_check_starts_beside_a_run_waiting_for_what_a_long_run_holds() {
     // A long UI capture holds the one browser; a unit run waits for it. The
     // unit run can only start once the capture ends, so a lint fits beside
-    // it then, and beside the capture now (clew, 0.9.0).
+    // it then, and beside the capture now (real use, 0.9.0).
     let jobs = named(
         vec![
             job(1, Running, 5, vec![browser(1)], "/a"),
@@ -1003,7 +1003,7 @@ fn a_check_starts_beside_a_run_waiting_for_what_a_long_run_holds() {
 #[test]
 fn runs_waiting_in_turn_for_one_resource_keep_no_cores_from_others() {
     // A capture (8 of 12 cores) holds the browser; three 4-core units wait
-    // for it in turn, and a 4-core lint behind them starts (clew, 0.11).
+    // for it in turn, and a 4-core lint behind them starts (real use, 0.11).
     let b = || vec![browser(1)];
     let mut jobs: Vec<Job> = vec![sized(job(1, Running, 8, b(), "/a"), 12, true)];
     for id in 2..=4 {

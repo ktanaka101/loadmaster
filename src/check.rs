@@ -406,10 +406,10 @@ mod tests {
 
     #[test]
     fn a_run_waiting_for_a_resource_can_crowd_out_other_tasks() {
-        // clew's case: a long UI capture holds the browser. A unit run waiting
-        // for it starts only when the capture ends, and every check that fits
-        // beside the capture fits beside it. A capture waiting beside a unit
-        // run takes 8 cores when it starts, and a 5-core check that fits
+        // As in real use, a long UI capture holds the browser. A unit run
+        // waiting for it starts only when the capture ends, and every check
+        // that fits beside the capture fits beside it. A capture waiting beside
+        // a unit run takes 8 cores when it starts, and a 5-core check that fits
         // beside the unit run now does not fit then.
         let text = "[resources.browser]\ncapacity = 1\n\n".to_owned()
             + &task("ui", 8, "browser = 1")
