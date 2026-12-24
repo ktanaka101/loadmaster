@@ -94,42 +94,19 @@ fn a_poll_starts_every_job_whose_turn_has_come() {
 }
 
 #[test]
-fn a_poll_sees_what_other_processes_change() {
+fn a_poll_counts_the_cpu_that_is_busy_outside_the_queue() {
     let f = fixture();
-    let other = Queue::open(f.dir.path()).unwrap();
-    let running = other.enqueue(&job("test", 8), me()).unwrap();
-    running.try_admit().unwrap();
-    let next = f.enqueue(&job("lint", 1));
-    for _ in 0..2 {
-        assert!(matches!(next.try_admit().unwrap(), Admission::Waiting(_)));
-    }
-    drop(running);
-    assert_eq!(next.try_admit().unwrap(), Admission::Admitted { cores: 1 });
-}
-
-#[test]
-fn a_poll_sees_that_the_cpu_is_free_again() {
-    let f = fixture();
-    let on_1_000 = |weight| Job {
+    let measured = "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, 1000, 900.0)";
+    f.queue.conn.execute(measured, [time::now()]).unwrap();
+    let adapts = Job {
         capacity: 1_000,
+        min_weight: 1,
         adapt_cpu: true,
-        ..job("test", weight)
+        ..job("test", 200)
     };
-    let running = f.enqueue(&on_1_000(1));
-    running.admit_now().unwrap();
-    let next = f.enqueue(&on_1_000(200));
-    // Half of it still counts once it is measured again, 3 s after this.
-    f.queue
-        .conn
-        .execute(
-            "INSERT INTO cpu (id, at, cores, outside) VALUES (1, ?1, 1000, 900.0)",
-            [time::now() - 1_000],
-        )
-        .unwrap();
-    assert!(matches!(next.try_admit().unwrap(), Admission::Waiting(_)));
-    std::thread::sleep(Duration::from_secs(2));
-    let starts = Admission::Admitted { cores: 200 };
-    assert_eq!(next.try_admit().unwrap(), starts);
+    let ticket = f.enqueue(&adapts);
+    let starts = Admission::Admitted { cores: 100 };
+    assert_eq!(ticket.try_admit().unwrap(), starts);
 }
 
 #[test]

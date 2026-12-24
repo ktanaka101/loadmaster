@@ -10,7 +10,6 @@ mod admission;
 mod outside;
 mod wait;
 
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
@@ -216,6 +215,11 @@ impl Job {
         self.state == JobState::Running && self.measure_only
     }
 
+    /// Whether what the rule decides for the job `id` depends on this one.
+    fn counts_for(&self, id: JobId) -> bool {
+        self.id <= id || self.runs_measured()
+    }
+
     fn has_owner(&self) -> bool {
         self.owner.is_some_and(|owner| owner.is_alive())
     }
@@ -312,14 +316,6 @@ impl Queue {
             conn,
             state_dir: state_dir.to_owned(),
         })
-    }
-
-    fn version(&self) -> Result<(i64, u64)> {
-        // It counts no commit of this connection.
-        let others = self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        Ok((others, self.conn.total_changes()))
     }
 
     /// Checked every time: a later loadmaster may have changed the queue since
@@ -439,7 +435,6 @@ impl Queue {
             id,
             resumed,
             held: true,
-            last: RefCell::new(None),
         })
     }
 
@@ -510,51 +505,20 @@ pub struct Ticket<'q> {
     pub id: JobId,
     pub resumed: bool,
     held: bool,
-    last: RefCell<Option<Poll>>,
 }
 
 const NOT_IN_LINE: &str = "this job is no longer in the queue";
 
-struct Poll {
-    version: (i64, u64),
-    jobs: Vec<Job>,
-    judged: Option<(Option<Outside>, Option<Admission>)>,
-}
-
 impl Ticket<'_> {
     pub fn try_admit(&self) -> Result<Admission> {
-        // Most polls change nothing: they take no lock, and judge the line again
-        // only if it changed.
-        let mut last = self.last.borrow_mut();
-        let version = self.queue.version()?;
-        if last.as_ref().is_none_or(|poll| poll.version != version) {
-            *last = Some(Poll {
-                version,
-                jobs: load_jobs(&self.queue.conn)?,
-                judged: None,
-            });
-        }
-        let poll = last.as_mut().expect("read above");
-        let outside = self.queue.outside_for(&poll.jobs)?;
-        // Measuring it changes nothing but the measurement.
-        poll.version.1 = self.queue.conn.total_changes();
-        let all_held = poll
-            .jobs
-            .iter()
-            .filter(|job| job.id < self.id || job.state == JobState::Running)
-            .all(Job::is_held);
-        if all_held {
-            if poll
-                .judged
-                .as_ref()
-                .is_none_or(|(with, _)| *with != outside)
-            {
-                let admission = decide(&poll.jobs, self.id, outside);
-                poll.judged = Some((outside, admission));
-            }
-            if let Some((_, Some(waiting @ Admission::Waiting(_)))) = &poll.judged {
-                return Ok(waiting.clone());
-            }
+        // Most polls change nothing, and take no lock.
+        let jobs = load_jobs(&self.queue.conn)?;
+        let outside = self.queue.outside_for(&jobs)?;
+        let mut counted = jobs.iter().filter(|job| job.counts_for(self.id));
+        if counted.all(Job::is_held)
+            && let Some(waiting @ Admission::Waiting(_)) = decide(&jobs, self.id, outside)
+        {
+            return Ok(waiting);
         }
         let (admission, _) = self.queue.write(|tx| {
             let jobs = load_jobs(tx)?;
