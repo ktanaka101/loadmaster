@@ -94,7 +94,9 @@ pub fn decide(jobs: &[Job], id: JobId, outside: Option<Outside>) -> Option<Admis
         let cores = job.cores();
         return Some(Admission::Admitted { cores });
     }
-    let counted = jobs.iter().filter(|job| job.counts_for(id));
+    let counted = jobs
+        .iter()
+        .filter(|job| job.id <= id || job.runs_measured());
     explain(counted, outside).remove(&id)
 }
 

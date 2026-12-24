@@ -93,6 +93,23 @@ fn a_poll_starts_every_job_whose_turn_has_come() {
     assert_eq!(third.try_admit().unwrap(), Admission::Admitted { cores: 4 });
 }
 
+/// Its cores would count as the queue's while the CPU busy outside is measured.
+#[test]
+fn a_poll_removes_a_killed_run_that_is_behind_it_too() {
+    let f = fixture();
+    let _ahead = f.enqueue(&job("ahead", 6));
+    let waits = f.enqueue(&job("waits", 4));
+    let killed = f.enqueue(&job("killed", 2));
+    assert_eq!(
+        killed.try_admit().unwrap(),
+        Admission::Admitted { cores: 2 }
+    );
+    f.change(killed.id, "owner_start = owner_start + 1");
+    std::mem::forget(killed);
+    assert!(matches!(waits.try_admit().unwrap(), Admission::Waiting(_)));
+    assert_eq!(cores_in_use(&load_jobs(&f.queue.conn).unwrap()), 6);
+}
+
 #[test]
 fn a_poll_counts_the_cpu_that_is_busy_outside_the_queue() {
     let f = fixture();

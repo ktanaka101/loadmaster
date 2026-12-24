@@ -2,6 +2,7 @@
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 
 use crate::sandbox::*;
@@ -52,27 +53,34 @@ fn a_run_that_cannot_be_meant_gets_nothing_in_line() {
 /// A slot that nobody knows of would go to another job as well.
 #[test]
 fn a_task_that_cannot_be_recorded_does_not_run() {
+    let does_not_run = |once: fn(&Path), why: &str| {
+        let sandbox = Sandbox::new(
+            4,
+            "
+            tasks.hold = { weight = 4, cmd = ['hold'] }
+            tasks.next = { weight = 4, cmd = ['touch', 'ran'] }
+            ",
+        );
+        let mut hold = sandbox.hold("hold");
+        let mut next = sandbox.wait_in_line("next");
+        once(&sandbox.path("state"));
+        sandbox.release("hold");
+        hold.exits(0);
+        let error = next.exits(125).stderr;
+        assert!(error.contains(why), "{error}");
+        assert!(!sandbox.repo.join("ran").exists());
+        assert_eq!(sandbox.history().last().unwrap()["outcome"], "error");
+    };
     // Root may write to any file.
-    if is_root() {
-        return;
+    if !is_root() {
+        let read_only = |state: &Path| {
+            let queue = state.join("queue-v4.db");
+            fs::set_permissions(queue, Permissions::from_mode(0o400)).unwrap();
+        };
+        does_not_run(read_only, "state/queue-v4.db");
     }
-    let sandbox = Sandbox::new(
-        4,
-        "
-        tasks.hold = { weight = 4, cmd = ['hold'] }
-        tasks.next = { weight = 4, cmd = ['touch', 'ran'] }
-        ",
-    );
-    let mut hold = sandbox.hold("hold");
-    let mut next = sandbox.wait_in_line("next");
-    let queue = sandbox.path("state/queue-v4.db");
-    fs::set_permissions(&queue, Permissions::from_mode(0o400)).unwrap();
-    sandbox.release("hold");
-    hold.exits(0);
-    let error = next.exits(125).stderr;
-    assert!(error.contains(queue.to_str().unwrap()), "{error}");
-    assert!(!sandbox.repo.join("ran").exists());
-    assert_eq!(sandbox.history()[1]["outcome"], "error");
+    let moved = |state: &Path| fs::rename(state, state.with_extension("old")).unwrap();
+    does_not_run(moved, "no longer in the queue");
 }
 
 #[test]

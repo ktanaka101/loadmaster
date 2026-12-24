@@ -79,15 +79,16 @@ impl Run<'_> {
         }
         let mut line = Line::default();
         loop {
+            // First, since the queue may be locked for long.
+            if let Some(&signal) = self.signals.take().first() {
+                return Ok(Some(128 + signal));
+            }
             let jobs = self.queue.snapshot()?.jobs;
             let Some(outside) = self.queue.outside(&jobs)? else {
                 return Ok(None);
             };
             if outside.cpu_limit(self.job.capacity) >= self.job.weight {
                 return Ok(None);
-            }
-            if let Some(&signal) = self.signals.take().first() {
-                return Ok(Some(128 + signal));
             }
             if self.out_of_time() {
                 say!(

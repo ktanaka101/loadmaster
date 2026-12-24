@@ -388,8 +388,7 @@ impl Scenario {
         capacity: u32,
         workload: &str,
     ) -> Scenario {
-        // At least one, since the check runs however idle it is.
-        let thousandths = |ran: &Ran| (ran.start, ran.end, (1_000.0 * ran.busy).max(1.0) as u64);
+        let thousandths = |ran: &Ran| (ran.start, ran.end, (1_000.0 * ran.busy) as u64);
         let mut tasks: BTreeMap<&str, Vec<&Ran>> = BTreeMap::new();
         for ran in ran.iter().filter(|ran| ran.check.workload == workload) {
             tasks.entry(&ran.check.task).or_default().push(ran);
@@ -546,6 +545,9 @@ mod tests {
         let idle = check(11_000, 4, 9_000, 0);
         let (_, over) = replayed(&[first, second, idle], &setting(2, None));
         assert_eq!(over, 9_000.0 / 20_000.0);
+        // Beside one that keeps every core busy, it adds nothing.
+        let full = [check(0, 2, 10_000, 4), check(0, 2, 10_000, 0)];
+        assert_eq!(replayed(&full, &Settings::new()).1, 0.0);
     }
 
     #[test]

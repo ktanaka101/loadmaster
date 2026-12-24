@@ -20,7 +20,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -213,11 +213,6 @@ impl Job {
 
     fn runs_measured(&self) -> bool {
         self.state == JobState::Running && self.measure_only
-    }
-
-    /// Whether what the rule decides for the job `id` depends on this one.
-    fn counts_for(&self, id: JobId) -> bool {
-        self.id <= id || self.runs_measured()
     }
 
     fn has_owner(&self) -> bool {
@@ -440,10 +435,12 @@ impl Queue {
 
     pub fn record_child(&self, id: JobId, child: ProcessGroup) -> Result<()> {
         let tx = self.begin()?;
-        tx.execute(
+        let recorded = tx.execute(
             "UPDATE jobs SET child_pgid = ?2, child_start = ?3 WHERE job_id = ?1",
             params![id, child.pgid, child.leader_start_time],
         )?;
+        // The queue may have been deleted meanwhile, and made anew.
+        ensure!(recorded == 1, NOT_IN_LINE);
         tx.commit()?;
         Ok(())
     }
@@ -514,8 +511,7 @@ impl Ticket<'_> {
         // Most polls change nothing, and take no lock.
         let jobs = load_jobs(&self.queue.conn)?;
         let outside = self.queue.outside_for(&jobs)?;
-        let mut counted = jobs.iter().filter(|job| job.counts_for(self.id));
-        if counted.all(Job::is_held)
+        if jobs.iter().all(Job::is_held)
             && let Some(waiting @ Admission::Waiting(_)) = decide(&jobs, self.id, outside)
         {
             return Ok(waiting);

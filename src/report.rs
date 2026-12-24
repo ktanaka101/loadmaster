@@ -156,20 +156,24 @@ impl<T: Copy + PartialOrd> Spread<T> {
 
 impl Stacking {
     pub fn of(ran: impl IntoIterator<Item = (u64, u64, u64)>, capacity: u64) -> Stacking {
-        let mut changes: BTreeMap<u64, i64> = BTreeMap::new();
+        let mut changes: BTreeMap<u64, (i64, i64)> = BTreeMap::new();
         for (start, end, weight) in ran {
-            *changes.entry(start).or_default() += weight.cast_signed();
-            *changes.entry(end).or_default() -= weight.cast_signed();
+            for (at, sign) in [(start, 1), (end, -1)] {
+                let (runs, level) = changes.entry(at).or_default();
+                *runs += sign;
+                *level += sign * weight.cast_signed();
+            }
         }
         let (mut busy, mut over, mut peak) = (0, 0, 0);
-        let (mut level, mut since) = (0u64, 0);
-        for (at, change) in changes {
-            if level > 0 {
+        let (mut running, mut level, mut since) = (0, 0u64, 0);
+        for (at, (runs, change)) in changes {
+            if running > 0 {
                 busy += at - since;
             }
             if level > capacity {
                 over += at - since;
             }
+            running += runs;
             level = level.saturating_add_signed(change);
             peak = peak.max(level);
             since = at;
