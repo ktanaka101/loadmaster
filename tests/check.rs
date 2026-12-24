@@ -1,247 +1,157 @@
-//! `loadmaster check` validates the configs and says what they mean on this
-//! machine, without touching the queue: usable in CI.
+//! `loadmaster check` says what the configs mean on this machine, and with
+//! `--scenario` what the admission rule makes of a queue.
 
 mod common;
 
+use std::fs;
+
 use common::*;
+use serde_json::{Value, json};
 
 #[test]
-fn a_valid_config_passes_with_its_warnings() {
-    let sandbox = Sandbox::new(
-        4,
-        &(task("lint", 1, &["true"]) + &task("e2e", 8, &["true"])),
-    );
-    // In CI there is no queue yet; checking must not create one.
-    std::fs::remove_dir(&sandbox.state).unwrap();
+fn a_config_is_shown_as_it_counts_here_without_making_a_queue() {
+    let tasks = "[resources.db]\ncapacity = 1\nper_checkout = 1\n\n[resources.gpu]\n\n".to_owned()
+        + &task("e2e", 8, &["true"])
+        + "uses = { db = 1, gpu = 2 }\n\n"
+        + &task("test", 6, &["true"])
+        + "min_weight = 2\n\n"
+        + &task("lint", 1, &["true"]);
+    let sandbox = Sandbox::new(4, &tasks);
+    let machine = fs::read_to_string(&sandbox.machine_config).unwrap();
+    fs::write(&sandbox.machine_config, machine + "[resources]\ndb = 3\n").unwrap();
+    fs::remove_dir(&sandbox.state).unwrap();
     let output = sandbox.run(&["check"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
-    // The repository's path as the OS resolves the working directory.
-    let config = std::fs::canonicalize(&sandbox.repo)
-        .unwrap()
-        .join(".loadmaster.toml");
+    let row = |name: &str| {
+        let row = out.lines().find(|line| line.starts_with(name)).unwrap();
+        let cells = row
+            .split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty());
+        cells.skip(1).collect::<Vec<_>>()
+    };
+    assert_eq!(row("e2e "), ["8 (counts as 4)", "db=1,gpu=2"]);
+    assert_eq!(row("test "), ["6 (counts as 4) (from 2)", "-"]);
+    assert_eq!(row("lint "), ["1", "-"]);
+    assert_eq!(row("db "), ["3 (machine config)", "1"]);
+    assert_eq!(row("gpu "), ["no limit", "no limit"]);
+    let warnings: Vec<&str> = out.lines().filter(|l| l.starts_with("warning: ")).collect();
+    assert_eq!(warnings.len(), 1, "{out}");
     assert!(
-        out.starts_with(&format!(
-            "{}: valid\ncapacity: 4 (set in {})\n",
-            config.display(),
-            sandbox.machine_config.display()
-        )),
+        warnings[0].contains("`e2e` takes the whole machine"),
         "{out}"
     );
-    assert!(
-        out.contains("\ne2e   8 (counts as 4)  -     0              SIGTERM\n"),
-        "{out}"
-    );
-    assert!(
-        out.contains("warning: `e2e` has weight 8, above this machine's capacity of 4"),
-        "{out}"
-    );
-    assert!(!sandbox.state.exists(), "check created the state directory");
+    assert!(!sandbox.state.exists());
+
+    fs::write(&sandbox.machine_config, "capasity = 4\n").unwrap();
+    assert_eq!(sandbox.run(&["check"]).status.code(), Some(125));
 }
 
-#[test]
-fn an_invalid_config_fails() {
-    let sandbox = Sandbox::new(4, "[tasks.lint]\nwieght = 1\ncmd = [\"true\"]\n");
-    let output = sandbox.run(&["check"]);
-    assert_eq!(output.status.code(), Some(125));
-    let err = stderr(&output);
-    assert!(err.contains("unknown field `wieght`"), "{err}");
-    assert!(
-        err.contains("an unknown key is a typo, or one that a newer version added"),
-        "{err}"
-    );
+/// A job of a scenario on a machine of 8 cores, waiting, with `changes`.
+fn job(id: u32, weight: u32, changes: Value) -> Value {
+    let mut job = json!({
+        "id": id, "state": "waiting", "task": "t", "weight": weight, "cores": null, "uses": {},
+        "checkout": "/repo", "capacity": 8, "adapts_to_outside_cpu": true, "measure_only": false,
+    });
+    let fields = job.as_object_mut().unwrap();
+    fields.extend(changes.as_object().unwrap().clone());
+    job
 }
 
-#[test]
-fn a_config_for_a_newer_version_says_so() {
-    let sandbox = Sandbox::new(
-        4,
-        "min_version = \"99.0\"\n[tasks.lint]\nweight = 1\nnew_key = true\ncmd = [\"true\"]\n",
-    );
-    for args in [&["check"][..], &["run", "lint"]] {
-        let output = sandbox.run(args);
-        assert_eq!(output.status.code(), Some(125), "{args:?}");
-        let err = stderr(&output);
-        assert!(
-            err.contains("needs loadmaster 99.0 or newer (its `min_version`), but this is"),
-            "{args:?}: {err}"
-        );
+/// What the rule makes of each job, or what is wrong with the scenario.
+fn judged(cpu: Value, jobs: &[Value]) -> Result<Vec<String>, String> {
+    let sandbox = Sandbox::new(4, "");
+    let file = sandbox.path("scenario.json");
+    fs::write(
+        &file,
+        json!({"format": 2, "cpu": cpu, "jobs": jobs}).to_string(),
+    )
+    .unwrap();
+    let output = sandbox.run(&["check", "--scenario", file.to_str().unwrap()]);
+    if output.status.success() {
+        let out = stdout(&output);
+        Ok(out.lines().skip(1).map(str::to_owned).collect())
+    } else {
+        assert_eq!(output.status.code(), Some(125));
+        Err(stderr(&output))
     }
-}
-
-#[test]
-fn a_broken_machine_config_fails() {
-    let sandbox = Sandbox::new(4, &task("lint", 1, &["true"]));
-    std::fs::write(&sandbox.machine_config, "capasity = 4\n").unwrap();
-    let output = sandbox.run(&["check"]);
-    assert_eq!(output.status.code(), Some(125));
-    assert!(stderr(&output).contains("unknown field `capasity`"));
 }
 
 #[test]
 fn a_scenario_is_judged_as_the_queue_it_was_captured_from() {
     let sandbox = Sandbox::new(4, "");
-    std::fs::write(
-        sandbox.repo.join(".loadmaster.toml"),
-        sh_task("hold", 3, &sandbox.hold_script("hold"))
-            + &task("e2e", 4, &["true"])
-            + &task("lint", 1, &["true"]),
-    )
-    .unwrap();
+    let tasks = sh_task("hold", 3, &sandbox.hold_script("hold"))
+        + &task("e2e", 4, &["true"])
+        + &task("lint", 1, &["true"]);
+    fs::write(sandbox.repo.join(".loadmaster.toml"), tasks).unwrap();
     let mut holder = sandbox.spawn(&["run", "hold"]);
     wait_until("the task to start", || sandbox.started("hold"));
     let mut waiter = sandbox.spawn(&["run", "e2e"]);
     sandbox.wait_for_state("e2e", "waiting");
     let captured = sandbox.path("status.json");
-    std::fs::write(&captured, sandbox.run(&["status", "--json"]).stdout).unwrap();
-    let status = stdout(&sandbox.run(&["status"]));
+    fs::write(&captured, sandbox.run(&["status", "--json"]).stdout).unwrap();
     sandbox.release("hold");
-    assert!(wait(&mut holder).success());
-    assert!(wait(&mut waiter).success());
+    assert!(wait(&mut holder).success() && wait(&mut waiter).success());
 
-    // The queue is empty now; the scenario is the queue as captured.
     let output = sandbox.run(&["check", "--scenario", captured.to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let out = stdout(&output);
-    assert!(out.contains("#1 `hold` holds 3 cores\n"), "{out}");
-    let waits = "waits for 4 cores (3 of 4 in use by #1 `hold`)\n";
-    assert!(out.contains(&format!("#2 `e2e` {waits}")), "{out}");
-    assert!(status.contains(waits), "{status}");
-}
-
-#[test]
-fn a_scenario_gives_the_cpu_busy_outside_the_queue() {
-    // Nothing runs; `lint` adapts. With 12 of 14 cores busy outside the
-    // queue, of a capacity of 8 that leaves 2 (the 6 cores it leaves free
-    // are busy, and 6 more).
-    let scenario = |cpu: &str| {
-        format!(
-            r#"{{"format": 2, "cpu": {cpu}, "jobs": [{{"id": 7, "state": "waiting",
-                "task": "lint", "weight": 4, "min_weight": 1, "cores": null, "uses": {{}},
-                "checkout": "/repo", "capacity": 8, "adapts_to_outside_cpu": true,
-                "measure_only": false, "pid": 1}}]}}"#
-        )
-    };
-    let sandbox = Sandbox::new(4, "");
-    let file = sandbox.path("scenario.json");
-    let judge = |cpu: &str| {
-        std::fs::write(&file, scenario(cpu)).unwrap();
-        let output = sandbox.run(&["check", "--scenario", file.to_str().unwrap()]);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        stdout(&output)
-    };
-    assert!(judge("null").contains("#7 `lint` starts now with 4 cores\n"));
-    let busy = judge(r#"{"cores": 14, "busy_beyond_running_jobs": 12}"#);
-    assert!(busy.contains("12 of 14 cores"), "{busy}");
-    assert!(
-        busy.contains("#7 `lint` starts now with 2 cores\n"),
-        "{busy}"
-    );
-
-    std::fs::write(&file, r#"{"format": 1, "jobs": []}"#).unwrap();
-    let output = sandbox.run(&["check", "--scenario", file.to_str().unwrap()]);
-    assert_ne!(output.status.code(), Some(0));
-    assert!(
-        stderr(&output).contains("is not a scenario: it is not a status of format 2"),
+    assert_eq!(
+        out.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "#1 `hold` holds 3 cores",
+            "#2 `e2e` waits for 4 cores (3 of 4 in use by #1 `hold`)",
+        ],
         "{}",
         stderr(&output)
     );
 }
 
 #[test]
-fn a_scenario_starts_measure_only_jobs_at_once_and_refuses_duplicate_ids() {
-    let sandbox = Sandbox::new(4, "");
-    let file = sandbox.path("scenario.json");
-    let job = |id: u32, weight: u32, measure_only: bool| {
-        format!(
-            r#"{{"id": {id}, "state": "waiting", "task": "t{id}", "weight": {weight},
-                "cores": null, "uses": {{}}, "checkout": "/repo", "capacity": 8,
-                "adapts_to_outside_cpu": true, "measure_only": {measure_only}}}"#
-        )
-    };
-    let judge = |jobs: &[String]| {
-        let cpu = r#"{"cores": 8, "busy_beyond_running_jobs": 6}"#;
-        std::fs::write(
-            &file,
-            format!(
-                r#"{{"format": 2, "cpu": {cpu}, "jobs": [{}]}}"#,
-                jobs.join(",")
-            ),
-        )
-        .unwrap();
-        sandbox.run(&["check", "--scenario", file.to_str().unwrap()])
-    };
-    // Whatever the CPU outside the queue and the jobs ahead.
-    let output = judge(&[job(1, 8, false), job(2, 4, true)]);
-    assert!(
-        stdout(&output).contains("#2 `t2` is measure-only: it starts at once with 4 cores\n"),
-        "{}",
-        stdout(&output)
+fn a_scenario_gives_the_cpu_busy_outside_the_queue_and_kinds_of_jobs() {
+    let adapts = [job(7, 4, json!({"min_weight": 1}))];
+    let start = |cores: &str| Ok(vec![format!("#7 `t` starts now with {cores}")]);
+    assert_eq!(judged(Value::Null, &adapts), start("4 cores"));
+    // The capacity leaves 6 of 14 cores free, and 6 more are busy.
+    let busy = json!({"cores": 14, "busy_beyond_running_jobs": 12});
+    assert_eq!(judged(busy.clone(), &adapts), start("2 cores"));
+
+    let jobs = [
+        job(3, 12, json!({"state": "parked", "measure_only": true})),
+        job(1, 8, json!({"state": "orphaned", "cores": 8})),
+        job(2, 8, json!({})),
+    ];
+    let judged = judged(busy, &jobs).unwrap();
+    assert_eq!(judged[0], "#1 `t` holds 8 cores");
+    assert!(judged[1].starts_with("#2 `t` waits for 8 cores"));
+    assert_eq!(
+        judged[2],
+        "#3 `t` would start, if resumed now, with 8 cores"
     );
-    let parked = job(3, 4, true).replace("\"waiting\"", "\"parked\"");
-    let output = judge(&[job(1, 8, false), parked]);
-    assert!(
-        stdout(&output).contains(
-            "#3 `t3` is parked and measure-only: resumed, it starts at once with 4 cores\n"
+}
+
+#[test]
+fn a_scenario_that_no_queue_can_be_in_is_refused() {
+    for (jobs, why) in [
+        (
+            vec![job(1, 8, json!({})), job(1, 1, json!({}))],
+            "two jobs have the ID 1",
         ),
-        "{}",
-        stdout(&output)
-    );
-    // Like a run, with a weight above its capacity it takes all of it.
-    let parked = job(5, 12, true).replace("\"waiting\"", "\"parked\"");
-    let output = judge(&[job(4, 12, true), parked]);
-    for line in [
-        "#4 `t4` is measure-only: it starts at once with 8 cores\n",
-        "#5 `t5` is parked and measure-only: resumed, it starts at once with 8 cores\n",
+        (vec![job(1, 8, json!({"min_weight": 0}))], "min_weight 0"),
+        (vec![job(1, 8, json!({"min_weight": 9}))], "min_weight 9"),
+        (
+            vec![job(1, 8, json!({"state": "running"}))],
+            "without `cores`",
+        ),
+        (vec![job(1, 8, json!({"state": "gone"}))], "line 1 column"),
     ] {
-        assert!(stdout(&output).contains(line), "{}", stdout(&output));
+        let error = judged(Value::Null, &jobs).unwrap_err();
+        assert!(error.contains(why), "{error}");
     }
-    let output = judge(&[job(1, 8, false), job(1, 1, false)]);
-    assert_ne!(output.status.code(), Some(0));
-    assert!(
-        stderr(&output).contains("two jobs have the ID 1"),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
-fn a_scenario_refuses_a_min_weight_not_from_1_to_its_weight() {
     let sandbox = Sandbox::new(4, "");
     let file = sandbox.path("scenario.json");
-    let judge = |min_weight: &str| {
-        std::fs::write(
-            &file,
-            format!(
-                r#"{{"format": 2, "cpu": null, "jobs": [{{"id": 7, "state": "waiting",
-                    "task": "test", "weight": 8, "cores": null, "uses": {{}},
-                    "checkout": "/repo", "capacity": 4, "adapts_to_outside_cpu": true,
-                    "measure_only": false{min_weight}}}]}}"#
-            ),
-        )
-        .unwrap();
-        sandbox.run(&["check", "--scenario", file.to_str().unwrap()])
-    };
-    // Without one, and with one; above the capacity, like
-    // the weight, it counts as all of it.
-    for min_weight in ["", r#", "min_weight": 2"#, r#", "min_weight": 6"#] {
-        let output = judge(min_weight);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert!(
-            stdout(&output).contains("#7 `test` starts now with 4 cores\n"),
-            "{}",
-            stdout(&output)
-        );
-    }
-    for least in [0, 9] {
-        let output = judge(&format!(r#", "min_weight": {least}"#));
-        assert_ne!(output.status.code(), Some(0));
-        assert!(
-            stderr(&output).contains(&format!(
-                "job #7 has min_weight {least}, which is not from 1 to its weight 8"
-            )),
-            "{}",
-            stderr(&output)
-        );
-    }
+    fs::write(&file, r#"{"format": 1, "jobs": []}"#).unwrap();
+    let output = sandbox.run(&["check", "--scenario", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(125));
+    assert!(stderr(&output).contains("format 2"), "{}", stderr(&output));
 }

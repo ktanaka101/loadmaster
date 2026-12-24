@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::history::{CheckResult, Record};
@@ -121,7 +122,7 @@ pub struct Ended {
 }
 
 impl Serialize for Admission {
-    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wait<'a> {
             starts_now: bool,
@@ -214,24 +215,24 @@ impl From<&Job> for JudgedJob {
 }
 
 impl TryFrom<JudgedJob> for Job {
-    type Error = String;
+    type Error = anyhow::Error;
 
-    fn try_from(job: JudgedJob) -> Result<Job, String> {
+    fn try_from(job: JudgedJob) -> Result<Job> {
         let state = match job.state {
             State::Running | State::Orphaned | State::Lingering => JobState::Running,
             State::Waiting => JobState::Waiting,
             State::Parked => JobState::Parked,
         };
         if state == JobState::Running && job.cores.is_none() {
-            return Err(format!("job #{} is {} without `cores`", job.id, job.state));
+            bail!("job #{} is {} without `cores`", job.id, job.state);
         }
         let min_weight = job.min_weight.unwrap_or(job.weight);
-        if !(1..=job.weight).contains(&min_weight) {
-            return Err(format!(
-                "job #{} has min_weight {min_weight}, which is not from 1 to its weight {}",
-                job.id, job.weight
-            ));
-        }
+        ensure!(
+            (1..=job.weight).contains(&min_weight),
+            "job #{} has min_weight {min_weight}, which is not from 1 to its weight {}",
+            job.id,
+            job.weight
+        );
         let used = |(name, demand): (String, Demand)| Use {
             name,
             amount: demand.amount,
@@ -295,22 +296,23 @@ impl From<&Record> for Ended {
 }
 
 /// The jobs of a status, in line order, and the CPU busy outside the queue.
-pub fn scenario(status: &str) -> Result<(Vec<Job>, Option<Outside>), String> {
+pub fn scenario(status: &str) -> Result<(Vec<Job>, Option<Outside>)> {
     #[derive(Deserialize)]
     struct Scenario {
         cpu: Option<Cpu>,
         jobs: Vec<JudgedJob>,
     }
-    let value: serde_json::Value = serde_json::from_str(status).map_err(|e| e.to_string())?;
-    if value["format"] != FORMAT {
-        return Err(format!("it is not a status of format {FORMAT}"));
-    }
-    let Scenario { cpu, jobs } = serde_json::from_str(status).map_err(|e| e.to_string())?;
-    let jobs: Result<Vec<Job>, String> = jobs.into_iter().map(Job::try_from).collect();
+    let value: serde_json::Value = serde_json::from_str(status)?;
+    ensure!(
+        value["format"] == FORMAT,
+        "it is not a status of format {FORMAT}"
+    );
+    let Scenario { cpu, jobs } = serde_json::from_str(status)?;
+    let jobs: Result<Vec<Job>> = jobs.into_iter().map(Job::try_from).collect();
     let mut jobs = jobs?;
     jobs.sort_by_key(|job| job.id);
     if let Some([job, _]) = jobs.array_windows().find(|[a, b]| a.id == b.id) {
-        return Err(format!("two jobs have the ID {}", job.id));
+        bail!("two jobs have the ID {}", job.id);
     }
     let outside = cpu.map(|cpu| Outside {
         busy: cpu.busy_beyond_running_jobs,

@@ -6,9 +6,10 @@
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Result;
+
 use super::{EXIT_GAVE_UP, Line, Run};
 use crate::cpu;
-use crate::error::Result;
 use crate::history::{self, Record};
 use crate::queue::JobState;
 use crate::time::{self, format_duration};
@@ -37,7 +38,7 @@ impl Run<'_> {
             return;
         };
         say!(
-            "loadmaster: note: the machine's CPUs were {:.0}% busy while `{}` ran, inside and \
+            "note: the machine's CPUs were {:.0}% busy while `{}` ran, inside and \
              outside the queue: a check slowed that much can run into a timeout, so a failure may \
              come from the load rather than the code",
             100.0 * share,
@@ -45,7 +46,7 @@ impl Run<'_> {
         );
         if self.adapts() {
             say!(
-                "loadmaster: next: run `{}` again from {}: it waits for the CPU outside the queue \
+                "next: run `{}` again from {}: it waits for the CPU outside the queue \
                  to leave `{}` its {} cores (at most {}), then gets in line",
                 self.again,
                 self.job.dir.display(),
@@ -87,13 +88,13 @@ impl Run<'_> {
             }
             if self.out_of_time() {
                 say!(
-                    "loadmaster: `{}` gave up after {}, not yet in line: it waited for the CPU \
+                    "`{}` gave up after {}, not yet in line: it waited for the CPU \
                      outside the queue (exit {EXIT_GAVE_UP}); no place in line was kept",
                     self.task.name,
                     format_duration(self.since.elapsed())
                 );
                 say!(
-                    "loadmaster: next: run `{}` again from {}: it waits for the CPU outside the \
+                    "next: run `{}` again from {}: it waits for the CPU outside the \
                      queue again, then gets in line",
                     self.again,
                     self.job.dir.display()
@@ -102,7 +103,7 @@ impl Run<'_> {
             }
             if line.is_due() {
                 tell!(
-                    "loadmaster: `{}` waits for the CPU outside the queue before getting in line: \
+                    "`{}` waits for the CPU outside the queue before getting in line: \
                      its last run here failed while the CPUs were {:.0}% busy, and {:.1} of {} \
                      cores are busy outside the queue now; it gets in line once its {} cores are \
                      free, or after {}",

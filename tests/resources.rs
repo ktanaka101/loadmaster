@@ -193,7 +193,7 @@ fn held_can_require_a_resource() {
     let broken = sandbox.run(&["run", "broken"]);
     assert_eq!(stdout(&broken), "held=1\n");
     assert!(
-        stderr(&broken).contains("(`broken`) does not use `db`"),
+        stderr(&broken).contains("`broken` does not use `db`"),
         "{}",
         stderr(&broken)
     );

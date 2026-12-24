@@ -254,23 +254,27 @@ fn processes_that_open_a_new_queue_at_once_make_it_once() {
 fn a_queue_of_another_layout_or_protocol_is_refused_and_left_alone() {
     let f = fixture();
     let ticket = f.enqueue(&job("test", 1));
-    for (is_later, change, back) in [
+    for (whose, change, back) in [
         (
-            true,
+            "a later loadmaster",
             "UPDATE protocol SET version = 3",
             "UPDATE protocol SET version = 2",
         ),
-        (true, "PRAGMA user_version = 4", "PRAGMA user_version = 3"),
+        (
+            "a later loadmaster",
+            "PRAGMA user_version = 4",
+            "PRAGMA user_version = 3",
+        ),
         // Layout 1 had no table for the protocol.
         (
-            false,
+            "loadmaster 0.14 or before",
             "ALTER TABLE protocol RENAME TO p; PRAGMA user_version = 1",
             "ALTER TABLE p RENAME TO protocol; PRAGMA user_version = 3",
         ),
     ] {
-        let refused = |result: Result<()>| match result {
-            Err(Error::OtherQueue { later, .. }) => assert_eq!(later, is_later, "{change}"),
-            other => panic!("{change}: {other:?}"),
+        let refused = |result: Result<()>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(whose), "{change}: {error}");
         };
         f.queue.conn.execute_batch(change).unwrap();
         let since = Queue::open(f.dir.path()).unwrap();

@@ -7,9 +7,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
 use crate::queue::{Job, PARK_TTL};
 
 /// Enough of the log's end for the usual run times and the latest checks.
@@ -234,9 +234,12 @@ pub fn append(state_dir: &Path, record: &Record) -> io::Result<()> {
 pub fn read(state_dir: &Path) -> Result<(Vec<Record>, usize)> {
     let path = path(state_dir);
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(parse(&bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), 0)),
-        Err(e) => Err(Error::io(format!("cannot read {}", path.display()), e)),
+        read => {
+            Ok(parse(&read.with_context(|| {
+                format!("cannot read {}", path.display())
+            })?))
+        }
     }
 }
 

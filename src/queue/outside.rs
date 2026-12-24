@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
+use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use super::wait::CpuOutside;
 use super::{Job, JobState, Queue, cores_in_use, load_jobs};
 use crate::cpu;
-use crate::error::Result;
 use crate::time;
 
 /// How long a measurement stands.

@@ -210,7 +210,7 @@ fn a_nested_run_from_another_checkout_is_rejected() {
     let output = output(cmd);
     assert_eq!(output.status.code(), Some(125));
     assert!(
-        stderr(&output).contains("was started from another checkout"),
+        stderr(&output).contains("another checkout"),
         "{}",
         stderr(&output)
     );

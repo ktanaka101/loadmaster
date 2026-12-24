@@ -1,33 +1,39 @@
 //! What loadmaster says: lines on stderr, and the words its commands share.
 
+use std::collections::BTreeMap;
 use std::env;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::config;
 use crate::queue::JobId;
 
-/// Writes a line to stderr, ignoring errors: `eprintln!` would panic if stderr
-/// is a closed pipe (e.g. `loadmaster run test 2>&1 | head -1`).
+/// Says a line on stderr.
 macro_rules! say {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
-    }};
+    ($($arg:tt)*) => {
+        crate::words::say_line(format_args!($($arg)*))
+    };
 }
 
 /// [`say!`] for a line that only informs (a job started, waits, ended),
 /// which `LOADMASTER_QUIET` leaves out; what asks for action is always said.
 macro_rules! tell {
-    ($($arg:tt)*) => {{
+    ($($arg:tt)*) => {
         if !crate::words::quiet() {
             crate::words::say!($($arg)*);
         }
-    }};
+    };
 }
 
 pub(crate) use {say, tell};
+
+pub fn say_line(line: fmt::Arguments) {
+    // In one write, to stay whole among what the task writes; and `eprintln!`
+    // would panic where stderr is a closed pipe.
+    let _ = io::stderr().write_all(format!("loadmaster: {line}\n").as_bytes());
+}
 
 /// Set (not empty, not `0`): `run` says only what asks for action
 /// (warnings, errors, giving up, `next:`), so the task's stderr passes
@@ -46,11 +52,8 @@ pub fn who(id: JobId, task: &str) -> String {
 
 /// `path` with the home directory as `~`: shorter, for an agent's context.
 pub fn tilde(path: &Path) -> String {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
+    let home = config::home();
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
@@ -95,6 +98,33 @@ pub fn format_ahead(ahead: usize) -> String {
 pub fn count(n: impl Display + PartialEq + From<u8>, what: &str) -> String {
     let s = if n == 1.into() { "" } else { "s" };
     format!("{n} {what}{s}")
+}
+
+/// "db=1,gpu=2".
+pub fn format_uses(uses: &BTreeMap<String, impl Display>) -> String {
+    if uses.is_empty() {
+        return "-".to_owned();
+    }
+    let uses = uses.iter().map(|(name, amount)| format!("{name}={amount}"));
+    uses.collect::<Vec<_>>().join(",")
+}
+
+/// Its first column to the left, and the others to the right.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let columns = rows.first().map_or(0, Vec::len);
+    let width = |at: usize| rows.iter().map(|row| row[at].chars().count()).max();
+    let widths: Vec<usize> = (0..columns).filter_map(width).collect();
+    let mut out = String::new();
+    for row in rows {
+        for (at, (cell, width)) in row.iter().zip(&widths).enumerate() {
+            out += &match at {
+                0 => format!("{cell:<width$}"),
+                _ => format!("  {cell:>width$}"),
+            };
+        }
+        out += "\n";
+    }
+    out
 }
 
 /// As one could type it in a shell.

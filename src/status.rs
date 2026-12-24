@@ -2,11 +2,13 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::Path;
 
-use crate::config::{self, MachineConfig, RepoConfig};
+use anyhow::Result;
+
+use crate::config::{self, MachineConfig};
 use crate::cpu;
-use crate::error::Result;
 use crate::history::{self, CheckResult, Record};
 use crate::json::{Cpu, Ended, FORMAT, JobStatus, Resource, State, Status};
 use crate::process::describe_group;
@@ -31,8 +33,7 @@ const LATELY: u64 = 30 * 60_000;
 const MOST_ENDED: usize = 5;
 
 pub fn run(args: Args) -> Result<i32> {
-    let config = RepoConfig::find(&config::current_dir()?);
-    let here = config.map(|config| config::checkout(&config));
+    let here = config::this_checkout().ok();
     let status = Status::seen_from(here.as_deref())?;
     if args.json {
         let value = serde_json::to_value(status).expect("its keys are strings");
@@ -63,7 +64,7 @@ impl Status {
             moving: (),
             other_queues: [],
             capacity: machine.capacity,
-            capacity_source: machine.capacity_source.to_string(),
+            capacity_source: machine.capacity_source.clone(),
             measure_only: machine.measure_only,
             cores_in_use: queue::cores_in_use(&jobs),
             cpu: outside.map(|outside| Cpu::of(outside, machine.capacity)),
@@ -191,7 +192,11 @@ fn resources(jobs: &[Job], machine: &MachineConfig) -> Vec<Resource> {
             let resource = resources.entry(&used.name).or_insert_with(|| Resource {
                 name: used.name.clone(),
                 in_use: 0,
-                capacity: machine.resources.get(&used.name).copied(),
+                capacity: machine
+                    .resources
+                    .get(&used.name)
+                    .copied()
+                    .map(NonZeroU32::get),
             });
             resource.capacity = resource.capacity.or(used.capacity);
             if job.state == JobState::Running {
@@ -287,7 +292,6 @@ impl JobStatus {
                  there",
                 format_ms((self.parked_at_ms? + PARK_TTL).saturating_sub(time::now()))
             ),
-            (State::Waiting, _) if job.measure_only => return None,
             (State::Waiting, Some(Admission::Admitted { cores })) if *cores < job.weight => {
                 format!("about to start, with {cores} of its {} cores", job.weight)
             }

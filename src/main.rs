@@ -5,7 +5,6 @@ mod check;
 mod config;
 mod cpu;
 mod doctor;
-mod error;
 mod guide;
 mod held;
 mod history;
@@ -86,10 +85,7 @@ fn main() {
         Cmd::Held(args) => held::run(args),
     };
     let code = result.unwrap_or_else(|e| {
-        say!("loadmaster: error: {e}");
-        if let Some(next) = e.next() {
-            say!("loadmaster: next: {next}");
-        }
+        say!("error: {e:#}");
         EXIT_ERROR
     });
     std::process::exit(code);

@@ -54,7 +54,11 @@ pub fn explain<'a>(
         let mut runs = job.state == JobState::Running;
         if !runs {
             let now: Vec<usize> = running.iter().chain(&measured).copied().collect();
-            let admission = judge(&line, i, &now, &mut starts);
+            let admission = if job.measure_only {
+                Admission::Admitted { cores: job.most() }
+            } else {
+                judge(&line, i, &now, &mut starts)
+            };
             if let Admission::Admitted { cores } = admission
                 && job.state == JobState::Waiting
                 && !job.measure_only

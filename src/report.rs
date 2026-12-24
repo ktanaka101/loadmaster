@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use anyhow::{Result, bail};
+
 use crate::config;
 use crate::cpu;
-use crate::error::{Error, Result};
 use crate::history::{self, CheckResult, Record};
 use crate::run::SATURATED;
 use crate::time::{format_ms, format_time, parse_time};
@@ -45,7 +46,7 @@ pub fn run(args: Args) -> Result<i32> {
     if let (Some(since), Some(until)) = (args.since, args.until)
         && until <= since
     {
-        return Err(Error::Usage("--until must be after --since".to_owned()));
+        bail!("--until must be after --since");
     }
     let options = Options {
         source: &history::path(&state_dir),

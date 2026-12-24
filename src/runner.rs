@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::error::{Error, Result};
+use anyhow::Result;
+
 use crate::process::{Descendants, Process, ProcessGroup};
 
 /// In a task's environment, the job whose slot it runs in.
@@ -125,7 +126,7 @@ impl Task {
 
 pub enum SpawnError {
     Spawn(io::Error),
-    Record(Error),
+    Record(anyhow::Error),
 }
 
 /// Starts `command` once `record` has stored its process group, which holds the
@@ -232,7 +233,7 @@ mod tests {
             spawn(&mut touch, libc::SIGTERM, move |group| record(&path, group))
         };
 
-        let lost = spawn_with(|_, _| Err(Error::Usage("the database is gone".to_owned())));
+        let lost = spawn_with(|_, _| anyhow::bail!("the database is gone"));
         assert!(matches!(lost, Err(SpawnError::Record(_))));
         let died = spawn_with(|_, _| panic!("as if loadmaster died here"));
         assert!(matches!(died, Err(SpawnError::Spawn(_))));

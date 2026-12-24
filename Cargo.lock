@@ -53,6 +53,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.104"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,6 +281,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "loadmaster"
 version = "0.17.0"
 dependencies = [
+ "anyhow",
  "clap",
  "libc",
  "rusqlite",
@@ -282,7 +289,6 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
- "thiserror",
  "toml",
 ]
 

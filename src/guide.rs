@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
+use anyhow::{Error, Result};
+
 use crate::config::{self, MachineConfig, RepoConfig};
-use crate::error::{Error, Result};
 use crate::queue::Job;
 use crate::time::format_ms;
 use crate::usual::Usual;
@@ -35,20 +36,18 @@ pub fn run() -> Result<i32> {
                 }
             );
         }
-        Err(e) => out += &format!("Machine config: invalid ({e})"),
+        Err(e) => out += &format!("Machine config: {e:#}"),
     }
     if let Some(dir) = &state_dir {
         out += &format!("; the queue every agent here shares is in {}", tilde(dir));
     }
     out += ".\n";
-    out += &match RepoConfig::locate(&cwd) {
+    out += &match config::locate(&cwd) {
         Err(e) => setup(&e),
-        Ok(path) => match RepoConfig::load(&path) {
-            Err(e) => format!(
-                "\n{}: invalid ({e}). `loadmaster check` says what to fix.\n",
-                tilde(&path)
-            ),
-            Ok(repo) => tasks(&repo, &machine.unwrap_or_default(), state_dir.as_deref()),
+        Ok(path) => match (RepoConfig::load(path), &machine) {
+            (Err(e), _) => format!("\n{e:#}\n"),
+            (Ok(repo), Ok(machine)) => tasks(&repo, machine, state_dir.as_deref()),
+            (Ok(_), Err(_)) => String::new(),
         },
     };
     out += RULES;
@@ -63,13 +62,13 @@ fn tasks(repo: &RepoConfig, machine: &MachineConfig, state_dir: Option<&Path>) -
     let mut out = format!(
         "\nTasks of {} (run one with `loadmaster run <task>`; it runs in {}; give extra \
          arguments after `--`, e.g. `loadmaster run <task> -- path/to/one.test.ts`):\n",
-        tilde(repo.path()),
+        tilde(&repo.path),
         tilde(repo.dir()),
     );
-    if repo.tasks().next().is_none() {
+    if repo.tasks.is_empty() {
         out += "- none defined\n";
     }
-    for task in repo.tasks() {
+    for task in repo.tasks.values() {
         let job = Job::of(task, repo, machine);
         let mut facts = vec![format!("weight {}", job.weight)];
         if job.min_weight < job.weight {
@@ -80,7 +79,7 @@ fn tasks(repo: &RepoConfig, machine: &MachineConfig, state_dir: Option<&Path>) -
             facts.push(format!("uses {}", uses.join(", ")));
         }
         if task.ok_exit_codes != [0] {
-            let codes: Vec<String> = task.ok_exit_codes.iter().map(i32::to_string).collect();
+            let codes: Vec<String> = task.ok_exit_codes.iter().map(u8::to_string).collect();
             facts.push(format!("passes on exit {}", codes.join(" or ")));
         }
         if let Some(run) = usual.run_time(&job) {
@@ -133,8 +132,8 @@ busy, do what its `loadmaster: next:` line says: that run waits for room first.
    - `gave up ... (exit 75)`: the `loadmaster: next:` line after it says what to run, word for \
 word, and from where; do it right away. Unless it says no place was kept, the place is kept \
 120 s for the same task, arguments and settings.
-   - `loadmaster: error:` (exit 125): loadmaster itself failed; do what its `loadmaster: next:` \
-line says, if it has one; do not retry blindly.
+   - `loadmaster: error:` (exit 125): loadmaster itself failed; do what the line says; do not \
+retry blindly.
    - `could not start` (exit 126 or 127): the task's program is missing or not executable.
    - `was killed by SIG...` (exit 128+n): interrupted, not failed; run it again if needed.
    - `stopped as asked`: it got its stop signal (a cancel, or your tool's timeout).

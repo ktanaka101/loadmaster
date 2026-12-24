@@ -63,7 +63,6 @@ fn the_guide_says_the_rules_without_a_working_setup() {
     let output = sandbox.run(&["guide"]);
     assert!(output.status.success());
     let out = stdout(&output);
-    assert!(out.contains(".loadmaster.toml: invalid ("), "{out}");
-    assert!(out.contains("`loadmaster check` says what to fix"), "{out}");
+    assert!(out.contains("invalid value: integer `0`"), "{out}");
     assert!(out.contains("\nRules:\n"), "{out}");
 }

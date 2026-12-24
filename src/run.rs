@@ -10,10 +10,11 @@ use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result};
+
 use crate::EXIT_ERROR;
 use crate::config::{self, MachineConfig, RepoConfig, Task};
 use crate::cpu;
-use crate::error::{Error, Result};
 use crate::held::{run_nested, take_refusals};
 use crate::history::{Outcome, Record};
 use crate::process::{self, ProcessId, describe_group};
@@ -65,9 +66,9 @@ pub fn run(args: Args) -> Result<i32> {
         return run_nested(&held.to_string_lossy(), &repo, task, &args.args);
     }
     let machine = MachineConfig::load()?;
-    let signals = Signals::install().map_err(|e| Error::io("cannot install signal handlers", e))?;
+    let signals = Signals::install().context("cannot install signal handlers")?;
     let (state_dir, queue) = queue::open()?;
-    let owner = ProcessId::current().map_err(|e| Error::io("cannot identify this process", e))?;
+    let owner = ProcessId::current().context("cannot identify this process")?;
     let run = Run {
         task,
         repo: &repo,
@@ -90,7 +91,7 @@ pub fn run(args: Args) -> Result<i32> {
     let ticket = queue.enqueue(&run.job, owner)?;
     let who = who(ticket.id, &task.name);
     if ticket.resumed {
-        tell!("loadmaster: {who} resumed its place in line");
+        tell!("{who} resumed its place in line");
     }
     let mut record = Record {
         job: ticket.id,
@@ -107,7 +108,7 @@ pub fn run(args: Args) -> Result<i32> {
     if record.ok == Some(false) || record.signal.is_some() {
         for refusal in refusals {
             say!(
-                "loadmaster: note: inside it, {refusal}; what asked must run through a task that \
+                "note: inside it, {refusal}; what asked must run through a task that \
                  has what it checks for (`loadmaster guide` lists them)"
             );
         }
@@ -116,7 +117,7 @@ pub fn run(args: Args) -> Result<i32> {
     queue.log(&record);
     // Last, for whoever reads only the end.
     if let Some(ended) = ended(&record) {
-        let mut line = format!("loadmaster: {who} {ended}");
+        let mut line = format!("{who} {ended}");
         if let Some(ms) = record.run_ms {
             line += &format!(" in {}", format_ms(ms));
         }
@@ -170,13 +171,13 @@ impl Run<'_> {
                 None => {
                     record.outcome = Outcome::GaveUp;
                     say!(
-                        "loadmaster: {who} gave up after waiting {} ({}) for {wait} (exit \
+                        "{who} gave up after waiting {} ({}) for {wait} (exit \
                          {EXIT_GAVE_UP})",
                         format_duration(self.since.elapsed()),
                         format_ahead(wait.ahead),
                     );
                     say!(
-                        "loadmaster: next: run `{}` again from {} within {}s: it resumes its \
+                        "next: run `{}` again from {} within {}s: it resumes its \
                          place in line",
                         self.again,
                         self.job.dir.display(),
@@ -206,7 +207,7 @@ impl Run<'_> {
             }
             if line.is_due() {
                 tell!(
-                    "loadmaster: {who} is waiting (weight {}, {}) for {wait}{}",
+                    "{who} is waiting (weight {}, {}) for {wait}{}",
                     self.job.weight,
                     format_ahead(wait.ahead),
                     self.running(&wait).unwrap_or_default(),
@@ -228,7 +229,7 @@ impl Run<'_> {
         let Some(kill) = ticket.cancel_requested()? else {
             return Ok(None);
         };
-        say!("loadmaster: {who} was canceled with `loadmaster cancel`");
+        say!("{who} was canceled with `loadmaster cancel`");
         Ok(Some(self.job.signal_to_stop(kill)))
     }
 
@@ -261,12 +262,12 @@ impl Run<'_> {
         if cores < self.job.weight {
             record.granted = Some(cores);
             tell!(
-                "loadmaster: {who} started with {cores} of its {} cores, the most that fit now \
+                "{who} started with {cores} of its {} cores, the most that fit now \
                  ({WEIGHT_ENV}={cores})",
                 self.job.weight
             );
         } else {
-            tell!("loadmaster: {who} started");
+            tell!("{who} started");
         }
         let mut command = runner::command(&self.task.cmd, &self.job.args, self.repo.dir());
         command
@@ -274,7 +275,7 @@ impl Run<'_> {
             .env(WEIGHT_ENV, cores.to_string())
             // Absolute: the task runs in another directory.
             .env(config::STATE_DIR_ENV, self.state_dir);
-        if let Some(path) = config::machine_config_override()? {
+        if let Some(path) = config::named_machine_config()? {
             command.env(config::CONFIG_ENV, path);
         }
         // Of a job of the same ID, in a queue made anew since.
@@ -296,7 +297,7 @@ impl Run<'_> {
         record.wait_ms = millis(started.duration_since(self.since));
         let status = self
             .supervise(&mut task, &ticket, who)
-            .map_err(|e| Error::io("cannot wait for the task", e))?;
+            .context("cannot wait for the task")?;
         // Before the slot is released, which may wait for the database.
         record.run_ms = Some(millis(started.elapsed()));
         record.cpu_ms = cpu::time_of_children()
@@ -307,13 +308,16 @@ impl Run<'_> {
         record.machine_busy = machine_busy(ticks_before);
         record.signal = status.signal();
         record.stopped = task.stop_sent;
-        record.ok = status
-            .code()
-            .map(|code| self.task.ok_exit_codes.contains(&code));
+        record.ok = status.code().map(|code| {
+            self.task
+                .ok_exit_codes
+                .iter()
+                .any(|&ok| code == i32::from(ok))
+        });
         self.warn_of_processes_left(&mut task);
         if task.group.is_alive() {
             say!(
-                "loadmaster: `{}` exited, but processes it started are still running in its \
+                "`{}` exited, but processes it started are still running in its \
                  process group ({}); its slot stays taken until they exit",
                 self.task.name,
                 describe_group(task.group.pgid, &task.group.members())
@@ -329,7 +333,7 @@ impl Run<'_> {
             if let Err(e) = ticket.hand_over(&mut pass_on_the_last) {
                 pass_on_the_last();
                 say!(
-                    "loadmaster: warning: could not hand over job #{id}: {e} (it will be \
+                    "warning: could not hand over job #{id}: {e} (it will be \
                      reclaimed once its processes exit)"
                 );
             }
@@ -364,7 +368,7 @@ impl Run<'_> {
                 && (kill || !task.stop_sent)
             {
                 say!(
-                    "loadmaster: {who} was canceled with `loadmaster cancel`; sending it {}",
+                    "{who} was canceled with `loadmaster cancel`; sending it {}",
                     runner::signal_name(self.job.signal_to_stop(kill))
                 );
                 task.pass_on(if kill { libc::SIGKILL } else { libc::SIGTERM });
@@ -385,7 +389,7 @@ impl Run<'_> {
         }
         if !left.is_empty() {
             say!(
-                "loadmaster: warning: `{}` exited, but processes it started outside its process \
+                "warning: `{}` exited, but processes it started outside its process \
                  group are still running ({}); nothing holds a slot for them, and they may hold \
                  ports or files that a later run needs",
                 self.task.name,
@@ -445,12 +449,9 @@ pub fn max_wait_from_env() -> Result<Option<u64>> {
     if value.trim().is_empty() {
         return Ok(None);
     }
-    let secs = value.trim().parse().map_err(|_| Error::InvalidEnv {
-        var: MAX_WAIT_ENV,
-        value: value.into_owned(),
-        expected: "a whole number of seconds",
-    })?;
-    Ok(Some(secs))
+    let secs = value.trim().parse();
+    secs.map(Some)
+        .with_context(|| format!("{MAX_WAIT_ENV}={value} is not a number of seconds"))
 }
 
 fn again(args: &Args) -> String {
@@ -467,7 +468,7 @@ fn again(args: &Args) -> String {
 
 /// Says why, and returns the exit code that a shell would.
 pub fn cannot_run(program: &str, why: &io::Error) -> i32 {
-    say!("loadmaster: error: cannot run `{program}`: {why}");
+    say!("error: cannot run `{program}`: {why}");
     if why.kind() == io::ErrorKind::NotFound {
         EXIT_NOT_FOUND
     } else {

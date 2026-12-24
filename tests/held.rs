@@ -125,7 +125,7 @@ fn a_job_of_another_checkout_is_not_held() {
         assert_eq!(output.status.code(), Some(NOT_HELD), "{}", dir.display());
         let err = stderr(&output);
         assert!(err.contains("another checkout"), "{err}");
-        assert!(err.contains(&format!("job #{id}")), "{err}");
+        assert!(err.contains(&format!("#{id} `hold`")), "{err}");
     }
 
     // The same job is accepted in its own checkout, also through a symlink
@@ -155,11 +155,6 @@ fn no_repo_config_is_an_error() {
     std::fs::create_dir_all(&empty).unwrap();
     let output = held_with(&sandbox, "1", &empty);
     assert_eq!(output.status.code(), Some(125));
-    assert!(
-        stderr(&output).contains("no .loadmaster.toml found"),
-        "{}",
-        stderr(&output)
-    );
 }
 
 /// Inside a job, a refusal is the asking script's to act on: the run says

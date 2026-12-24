@@ -24,10 +24,12 @@
 //!   keeps what it recorded, and is replayed beside them.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use anyhow::{Result, anyhow, bail};
+
 use crate::config::{self, MachineConfig, RepoConfig};
-use crate::error::{Error, Result};
 use crate::history::{self, CheckResult, Record};
 use crate::queue::{self, Job, JobId, JobState, Use};
 use crate::report::percentile;
@@ -326,11 +328,12 @@ pub fn run(args: Args) -> Result<i32> {
     // As the config declares them: the replay caps them at the capacity,
     // as the machine counts them.
     let current: Settings = repo
-        .tasks()
+        .tasks
+        .values()
         .map(|t| {
             let setting = TaskSetting {
-                weight: t.weight,
-                min_weight: t.min_weight,
+                weight: t.weight.get(),
+                min_weight: t.min_weight.map(NonZeroU32::get),
             };
             (t.name.clone(), setting)
         })
@@ -435,7 +438,7 @@ pub fn run(args: Args) -> Result<i32> {
         "loadmaster tune: what other settings of {} would have done to the {} checks of this \
          machine that ran from {} to {} ({ours} of them of this repository, from any of its \
          worktrees), replayed through the admission rule itself on {capacity} cores.\n\n",
-        tilde(repo.path()),
+        tilde(&repo.path),
         checks.len(),
         format_time(first),
         format_time(last),
@@ -553,9 +556,7 @@ fn with_changes(current: &Settings, sets: &[String]) -> Result<Settings> {
     let mut settings = current.clone();
     for set in sets {
         let invalid = |why: &str| {
-            Error::Usage(format!(
-                "--set {set}: {why}; expected TASK.weight=N or TASK.min_weight=N (or `none`)"
-            ))
+            anyhow!("--set {set}: {why}; expected TASK.weight=N or TASK.min_weight=N (or `none`)")
         };
         let (key, value) = set.split_once('=').ok_or_else(|| invalid("no `=`"))?;
         let (task, field) = key.rsplit_once('.').ok_or_else(|| invalid("no `.`"))?;
@@ -579,11 +580,11 @@ fn with_changes(current: &Settings, sets: &[String]) -> Result<Settings> {
     }
     for (task, setting) in &settings {
         if let Some(least) = setting.min_weight.filter(|&l| l > setting.weight) {
-            return Err(Error::Usage(format!(
+            bail!(
                 "--set: `{task}` would have min_weight {least}, above its weight {}: \
                  min_weight must not be above the weight",
                 setting.weight
-            )));
+            );
         }
     }
     Ok(settings)

@@ -15,19 +15,20 @@ use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, MachineConfig, RepoConfig, Task};
-use crate::error::{Error, Result};
+use crate::config::{self, MachineConfig, RepoConfig, Task, VERSION};
 use crate::history::{self, Outcome, Record};
 use crate::process::{ProcessGroup, ProcessId};
 use crate::time;
@@ -172,20 +173,23 @@ pub struct Use {
 impl Job {
     /// A run of `task` on this machine, as it gets in line.
     pub fn of(task: &Task, repo: &RepoConfig, machine: &MachineConfig) -> Job {
-        let weight = task.weight.min(machine.capacity);
-        let limited = |(name, &amount): (&String, &u32)| {
-            let declared = repo.resource(name).cloned().unwrap_or_default();
+        let weight = task.weight.get().min(machine.capacity);
+        let limited = |(name, amount): (&String, &NonZeroU32)| {
+            let declared = repo.resources.get(name).cloned().unwrap_or_default();
+            let capacity = machine.resources.get(name).copied().or(declared.capacity);
             Use {
                 name: name.clone(),
-                amount,
-                capacity: machine.resources.get(name).copied().or(declared.capacity),
-                per_checkout: declared.per_checkout,
+                amount: amount.get(),
+                capacity: capacity.map(NonZeroU32::get),
+                per_checkout: declared.per_checkout.map(NonZeroU32::get),
             }
         };
         Job {
             task: task.name.clone(),
             weight,
-            min_weight: task.min_weight.unwrap_or(weight).min(weight),
+            min_weight: task
+                .min_weight
+                .map_or(weight, |least| weight.min(least.get())),
             checkout: repo.checkout(),
             capacity: machine.capacity,
             measure_only: machine.measure_only,
@@ -267,26 +271,30 @@ pub struct Queue {
 /// The queue of this machine, and the state directory it is in.
 pub fn open() -> Result<(PathBuf, Queue)> {
     let dir = config::state_dir()?;
-    match Queue::open(&dir) {
-        Ok(queue) => Ok((dir, queue)),
+    let queue = Queue::open(&dir).or_else(|e| {
         // SQLite's errors do not say that the directory is not writable.
-        Err(e) => Err(match try_writing(&dir) {
-            Ok(()) => e,
-            Err(denied) => Error::StateDirNotWritable {
-                dir,
-                detail: denied.to_string(),
-            },
-        }),
-    }
+        try_writing(&dir)?;
+        Err(e.context(format!("cannot open the queue in {}", dir.display())))
+    })?;
+    Ok((dir, queue))
 }
 
 /// Makes a file in `state_dir`, and removes it again.
-pub fn try_writing(state_dir: &Path) -> io::Result<()> {
-    make(state_dir)?;
+pub fn try_writing(state_dir: &Path) -> Result<()> {
     let name = format!(".write-test-{}-{}", std::process::id(), time::now());
     let probe = state_dir.join(name);
-    fs::File::create_new(&probe)?;
-    fs::remove_file(probe)
+    make(state_dir)
+        .and_then(|()| fs::File::create_new(&probe))
+        .and_then(|_| fs::remove_file(&probe))
+        .map_err(|e| {
+            anyhow!(
+                "cannot write to the state directory {}: {e}\nThe queue in it is the one that \
+                 every agent on this machine shares: let this command write there, in the \
+                 settings of the tool that runs it. Another LOADMASTER_STATE_DIR would be \
+                 another queue",
+                state_dir.display()
+            )
+        })
 }
 
 fn make(state_dir: &Path) -> io::Result<()> {
@@ -299,15 +307,12 @@ fn make(state_dir: &Path) -> io::Result<()> {
 impl Queue {
     /// The queue in `state_dir`, both made if they are not there.
     pub fn open(state_dir: &Path) -> Result<Queue> {
-        make(state_dir)
-            .map_err(|e| Error::io(format!("cannot create {}", state_dir.display()), e))?;
+        make(state_dir)?;
         let conn = Connection::open(state_dir.join(QUEUE_DB_FILE))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // SQLite falls back to this without saying so.
         if conn.is_readonly(rusqlite::MAIN_DB)? {
-            return Err(Error::QueueReadOnly {
-                path: state_dir.join(QUEUE_DB_FILE),
-            });
+            bail!("its permissions let this process only read it");
         }
         enable_wal(&conn)?;
         // A queue lost with the power names only processes that are gone.
@@ -378,7 +383,7 @@ impl Queue {
 
     pub fn log(&self, record: &Record) {
         if let Err(e) = history::append(&self.state_dir, record) {
-            say!("loadmaster: warning: cannot write the history log: {e}");
+            say!("warning: cannot write the history log: {e}");
         }
     }
 
@@ -509,18 +514,15 @@ fn signal_task(tx: &Transaction, job: &Job) -> Result<()> {
     let Some(child) = job.child.filter(|_| kill || !done) else {
         return Ok(());
     };
-    if let Err(source) = child.signal(job.signal_to_stop(kill)) {
-        if source.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(());
-        }
-        return Err(Error::CannotSignal {
-            id: job.id,
-            why: format!(
-                "its loadmaster is gone, and its task's process group {} could not be signalled",
-                child.pgid
-            ),
-            source,
-        });
+    match child.signal(job.signal_to_stop(kill)) {
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        sent => sent.with_context(|| {
+            format!(
+                "cannot stop job #{}: its loadmaster is gone, and this process may not signal its \
+                 process group {}, as in a sandbox",
+                job.id, child.pgid
+            )
+        })?,
     }
     tx.execute(
         "UPDATE cancel_requests SET signal_done = max(signal_done, kill) WHERE job = ?1",
@@ -538,6 +540,8 @@ pub struct Ticket<'q> {
     held: bool,
     last: RefCell<Option<Poll>>,
 }
+
+const NOT_IN_LINE: &str = "this job is no longer in the queue";
 
 /// The queue as [`Ticket::try_admit`] last read it, and what came of it.
 struct Poll {
@@ -592,7 +596,7 @@ impl Ticket<'_> {
                     params![id, time::now(), cores],
                 )?;
             }
-            decide(&jobs, self.id, outside).ok_or(Error::JobVanished(self.id))
+            decide(&jobs, self.id, outside).context(NOT_IN_LINE)
         })?;
         Ok(admission)
     }
@@ -606,7 +610,7 @@ impl Ticket<'_> {
                 params![self.id, time::now()],
                 |r| r.get(0),
             );
-            started.optional()?.ok_or(Error::JobVanished(self.id))
+            started.optional()?.context(NOT_IN_LINE)
         })?;
         Ok(cores)
     }
@@ -629,7 +633,7 @@ impl Ticket<'_> {
             .optional()?;
         tx.commit()?;
         if parked == 0 && started.is_none() {
-            return Err(Error::JobVanished(self.id));
+            bail!(NOT_IN_LINE);
         }
         self.held = parked == 0;
         Ok(started)
@@ -690,7 +694,7 @@ impl Drop for Ticket<'_> {
         }
         if let Err(e) = self.queue.write(|tx| remove(tx, self.id)) {
             say!(
-                "loadmaster: warning: could not release job #{}: {e} (it will be reclaimed once \
+                "warning: could not release job #{}: {e} (it will be reclaimed once \
                  this process exits)",
                 self.id
             );
@@ -738,15 +742,19 @@ fn check_shared(conn: &Connection, state_dir: &Path) -> Result<()> {
     let layout = layout(conn)?;
     // Layout 1 had no table for it.
     let protocol = if layout < 2 { 1 } else { protocol(conn)? };
-    let later = match (layout, protocol).cmp(&(LAYOUT, PROTOCOL)) {
-        Ordering::Equal => return Ok(()),
-        Ordering::Greater => true,
-        Ordering::Less => false,
-    };
-    Err(Error::OtherQueue {
-        path: state_dir.join(QUEUE_DB_FILE),
-        later,
-    })
+    let path = state_dir.join(QUEUE_DB_FILE);
+    let queue = path.display();
+    match (layout, protocol).cmp(&(LAYOUT, PROTOCOL)) {
+        Ordering::Equal => Ok(()),
+        Ordering::Greater => bail!(
+            "{queue} is of a later loadmaster than this one, {VERSION}: upgrade to the one that \
+             the other agents on this machine use"
+        ),
+        Ordering::Less => bail!(
+            "{queue} is of loadmaster 0.14 or before, which this one, {VERSION}, cannot share: \
+             delete it once none of those runs on this machine"
+        ),
+    }
 }
 
 /// 0 if the database was not set up yet.

@@ -5,8 +5,9 @@ use std::env;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, RepoConfig};
-use crate::error::{Error, Result};
+use anyhow::{Context, Result};
+
+use crate::config;
 use crate::history::{Outcome, Record};
 use crate::process::ProcessId;
 use crate::queue::{self, Job, JobId, JobState};
@@ -68,8 +69,7 @@ pub fn run(args: Args) -> Result<i32> {
         .and_then(|value| value.trim().parse::<JobId>().ok());
     // Each once: a second SIGTERM would reach the task again.
     let ids: BTreeSet<JobId> = if args.here {
-        let config = RepoConfig::locate(&config::current_dir()?)?;
-        let here = config::checkout(&config);
+        let here = config::this_checkout()?;
         let jobs = queue.snapshot()?.jobs.into_iter();
         jobs.filter(|job| job.checkout == here)
             .map(|job| job.id)
@@ -82,12 +82,12 @@ pub fn run(args: Args) -> Result<i32> {
     let mut stopping: Vec<(Job, String)> = Vec::new();
     for id in ids {
         if Some(id) == own {
-            say!("loadmaster: not canceling job #{id}: this command runs in it");
+            say!("not canceling job #{id}: this command runs in it");
             continue;
         }
         let Some(job) = queue.stop(id, args.kill)? else {
             if !args.here {
-                say!("loadmaster: job #{id} is not in the queue");
+                say!("job #{id} is not in the queue");
             }
             continue;
         };
@@ -139,17 +139,15 @@ pub fn run(args: Args) -> Result<i32> {
             if job.state == JobState::Parked || job.is_orphaned() {
                 queue.stop(job.id, args.kill)?;
             } else if let Some(owner) = job.owner.filter(ProcessId::is_stopped)
-                && let Err(source) = owner.signal(libc::SIGCONT)
+                && let Err(e) = owner.signal(libc::SIGCONT)
                 && owner.is_stopped()
             {
-                return Err(Error::CannotSignal {
-                    id: job.id,
-                    why: format!(
-                        "its loadmaster (process {}) is stopped, and could not be continued to \
-                         act on the request",
-                        owner.pid
-                    ),
-                    source,
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot stop job #{}: its loadmaster (process {}) is stopped, and this \
+                         process may not continue it, as in a sandbox",
+                        job.id, owner.pid
+                    )
                 });
             }
         }
@@ -157,7 +155,7 @@ pub fn run(args: Args) -> Result<i32> {
             hinted = true;
             for job in left {
                 say!(
-                    "loadmaster: #{} `{}` is still stopping{}",
+                    "#{} `{}` is still stopping{}",
                     job.id,
                     job.task,
                     if args.kill {
