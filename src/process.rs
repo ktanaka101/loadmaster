@@ -547,7 +547,7 @@ impl CpuTicks {
         let busy = self.busy.checked_sub(earlier.busy)?;
         let idle = (self.total - self.busy).checked_sub(earlier.total - earlier.busy)?;
         let total = busy + idle;
-        (total > 0).then(|| busy as f64 / total as f64)
+        (total > 0).then_some(busy as f64 / total as f64)
     }
 }
 
