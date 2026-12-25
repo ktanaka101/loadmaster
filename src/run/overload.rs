@@ -147,7 +147,7 @@ mod tests {
         let failed = || Record {
             ok: Some(false),
             run_ms: Some(3_000),
-            machine_busy: Some(0.95 * cores),
+            machine_busy: Some(0.96 * cores),
             ..Record::default()
         };
         let killed = Record {
