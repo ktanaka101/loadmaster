@@ -74,12 +74,13 @@ const RULES: &str = "
 Rules:
 1. Run checks only with `loadmaster run`, never the commands behind them: one outside the line \
 overloads the machine for every agent on it, and their checks time out.
-2. One `loadmaster` command per tool call, with nothing chained to it (`; echo $?`, `| tail`, \
+2. One `loadmaster` command per tool call, with nothing after it (`; echo $?`, `| tail`, \
 `&& ...`): its exit code is the check's.
-3. Waiting is normal: do not stop it, and do not start a second one. If your tool hands back \
-control before it ends, go on with that session.
-4. Your tool's timeout must cover the wait, the run and its clean-up. With LOADMASTER_MAX_WAIT \
-(seconds) below it, loadmaster gives up first, and keeps your place.
+3. Waiting is normal: do not stop the command, and do not start the same check again. If your \
+tool hands back control before it ends, go on with that session.
+4. Your tool's timeout must cover the wait, the run and its clean-up. Where it may not, \
+`loadmaster run --max-wait <SECONDS> <task>` gives up waiting before that and keeps your place; \
+LOADMASTER_MAX_WAIT is its default.
 5. Its last `loadmaster:` line says how it ended:
    - `passed`, or `failed (exit N)`: the check's own result.
    - `gave up ... (exit 75)`: run what the `next:` line says, right away and from the same \

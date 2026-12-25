@@ -297,7 +297,7 @@ fn the_text_is_about_this_checkout_and_the_jobs_ahead_of_its_own() {
     );
     let rest = "not listed: 1 job of other checkouts (1 waiting) ";
     assert!(here.contains(rest), "{here}");
-    let why = "from this checkout: 1 job ahead; waits for 1 core (4 of 4 could be in use when #3 \
+    let why = "from this checkout: 1 waiting job ahead; waits for 1 core (4 of 4 could be in use when #3 \
                `whole` starts) and `db` (1 of 1 in use by #2 `e2e`)\n";
     assert!(here.contains(why), "{here}");
     assert_eq!(here.matches("waits for ").count(), 1, "{here}");

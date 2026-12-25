@@ -81,7 +81,7 @@ pub fn join_few(parts: impl IntoIterator<Item = String>) -> String {
 pub fn format_ahead(ahead: usize) -> String {
     match ahead {
         0 => "next in line".to_owned(),
-        n => format!("{} ahead", count(n, "job")),
+        n => format!("{} ahead", count(n, "waiting job")),
     }
 }
 
