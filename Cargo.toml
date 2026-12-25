@@ -1,6 +1,6 @@
 [package]
 name = "loadmaster"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2024"
 description = "Weighted job admission for parallel AI agents"
 license = "MIT OR Apache-2.0"
