@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::iter::once;
+use std::mem;
 use std::path::Path;
 
 use super::outside::Outside;
@@ -40,6 +41,15 @@ pub fn explain<'a>(
     jobs: impl IntoIterator<Item = &'a Job>,
     outside: Option<Outside>,
 ) -> BTreeMap<JobId, Admission> {
+    judge_all(jobs, outside, true)
+}
+
+/// Finds the first thing each job is short of, or if `all_short`, every one.
+fn judge_all<'a>(
+    jobs: impl IntoIterator<Item = &'a Job>,
+    outside: Option<Outside>,
+    all_short: bool,
+) -> BTreeMap<JobId, Admission> {
     let mut line: Vec<Claim> = jobs
         .into_iter()
         .map(|job| Claim::of(job, outside))
@@ -59,7 +69,7 @@ pub fn explain<'a>(
                     cores: job.most_cores(),
                 }
             } else {
-                judge(&line, i, &now, &mut starts)
+                judge(&line, i, &now, &mut starts, all_short)
             };
             if let Admission::Admitted { cores } = admission
                 && job.state == JobState::Waiting
@@ -71,7 +81,7 @@ pub fn explain<'a>(
             admissions.insert(job.id, admission);
         }
         for start in &mut starts {
-            start.add(&line, i);
+            start.uncounted.push(i);
         }
         if runs {
             running.push(i);
@@ -79,9 +89,7 @@ pub fn explain<'a>(
             // One start stands for all with the same demands.
             let mut start = Start::of(&line, i);
             let ahead = in_line.iter().take_while(|&&other| other < i);
-            for &other in ahead.chain(&measured) {
-                start.add(&line, other);
-            }
+            start.uncounted.extend(ahead.chain(&measured));
             starts.push(start);
         }
     }
@@ -102,7 +110,7 @@ pub fn decide(jobs: &[Job], id: JobId, outside: Option<Outside>) -> Option<Admis
 
 /// Without the measure-only jobs, which start by themselves.
 pub fn starting(jobs: &[Job], outside: Option<Outside>) -> Vec<(JobId, u32)> {
-    let admissions = explain(jobs, outside);
+    let admissions = judge_all(jobs, outside, false);
     jobs.iter()
         .filter(|job| job.state == JobState::Waiting && !job.measure_only)
         .filter_map(|job| match admissions.get(&job.id)? {
@@ -112,11 +120,20 @@ pub fn starting(jobs: &[Job], outside: Option<Outside>) -> Vec<(JobId, u32)> {
         .collect()
 }
 
-fn judge<'a>(line: &[Claim<'a>], at: usize, now: &[usize], starts: &mut [Start<'a>]) -> Admission {
+fn judge<'a>(
+    line: &[Claim<'a>],
+    at: usize,
+    now: &[usize],
+    starts: &mut [Start<'a>],
+    all_short: bool,
+) -> Admission {
     let claim = &line[at];
     let mut cores = claim.most(Dim::Cpu);
     let mut short = Vec::new();
     'demands: for demand in &claim.demands {
+        if !all_short && !short.is_empty() {
+            break;
+        }
         let dim = demand.dim;
         let shortage = |used, limit, limit_set_by: Option<&Job>, cause| Shortage {
             need: dim.need(),
@@ -150,6 +167,7 @@ fn judge<'a>(line: &[Claim<'a>], at: usize, now: &[usize], starts: &mut [Start<'
         let mut room = limit - used;
 
         for start in starts.iter_mut() {
+            start.count(line);
             let x = &line[start.at];
             let used = x.most(dim) + start.most_beside(line, dim);
             let (limit, set_by) = demand.smallest_limit(once(x).chain(start.binding(line, dim)));
@@ -311,6 +329,8 @@ impl<'a> Claim<'a> {
 /// could use beside it.
 struct Start<'a> {
     at: usize,
+    /// Jobs ahead that the rest leaves out: most starts are never asked about.
+    uncounted: Vec<usize>,
     /// The limit that they keep on each dimension: X's, or if X does not use it,
     /// the largest that any of them got in line with.
     within: BTreeMap<Dim<'a>, u64>,
@@ -362,12 +382,28 @@ impl<'a> Start<'a> {
     fn of(line: &[Claim<'a>], at: usize) -> Start<'a> {
         Start {
             at,
+            uncounted: Vec::new(),
             within: line[at].demands.iter().map(|d| (d.dim, d.limit)).collect(),
             fitting: Vec::new(),
             together: BTreeMap::new(),
             tight: Vec::new(),
             tracked: Vec::new(),
             sets: BTreeMap::new(),
+        }
+    }
+
+    fn count(&mut self, line: &[Claim<'a>]) {
+        if self.uncounted.is_empty() {
+            return;
+        }
+        for other in mem::take(&mut self.uncounted) {
+            self.add(line, other);
+        }
+        let tight = self.find_tight(line);
+        if self.tight != tight {
+            self.tracked = Tracked::of(&tight);
+            self.tight = tight;
+            self.sets.clear();
         }
     }
 
@@ -391,12 +427,6 @@ impl<'a> Start<'a> {
                     together.binding = other;
                 }
             }
-        }
-        let tight = self.find_tight(line);
-        if self.tight != tight {
-            self.tracked = Tracked::of(&tight);
-            self.tight = tight;
-            self.sets.clear();
         }
     }
 
@@ -433,6 +463,9 @@ impl<'a> Start<'a> {
             .entry(dim)
             .or_insert_with(|| Sets::none(states as usize));
         for &i in &self.fitting[sets.jobs_added..] {
+            if sets.top.0 == room {
+                break;
+            }
             let takes: Vec<(&Tracked, u64)> = self
                 .tracked
                 .iter()

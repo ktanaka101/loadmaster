@@ -75,10 +75,21 @@ fn line(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
 
 /// What starts, as each job decides it for itself too.
 fn starts_with(jobs: &[Job], outside: Option<Outside>) -> Vec<(JobId, u32)> {
-    for (id, admission) in explain(jobs, outside) {
-        assert_eq!(decide(jobs, id, outside), Some(admission), "{jobs:#?}");
+    let admissions = explain(jobs, outside);
+    for (&id, admission) in &admissions {
+        let decided = decide(jobs, id, outside);
+        assert_eq!(decided.as_ref(), Some(admission), "{jobs:#?}");
     }
-    starting(jobs, outside)
+    let start = |job: &Job| match admissions.get(&job.id)? {
+        Admission::Admitted { cores } => Some((job.id, *cores)),
+        Admission::Waiting(_) => None,
+    };
+    let could = jobs
+        .iter()
+        .filter(|job| job.state == Waiting && !job.measure_only);
+    let starts = starting(jobs, outside);
+    assert_eq!(starts, could.filter_map(start).collect::<Vec<_>>());
+    starts
 }
 
 fn starts(jobs: impl IntoIterator<Item = Job>) -> Vec<JobId> {
@@ -638,4 +649,14 @@ fn a_long_line_is_judged_in_little_time() {
         let took = from.elapsed();
         assert!(took < Duration::from_secs(2), "{took:?}: {line:#?}");
     }
+    // `tune` asks only what starts, for every check there was.
+    let checkout = |i| Job {
+        checkout: format!("/{i}").into(),
+        ..with(db(), waiting(1))
+    };
+    let full = line([running(8)].into_iter().chain((1..=400).map(checkout)));
+    let from = Instant::now();
+    assert_eq!(starting(&full, None), []);
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }
