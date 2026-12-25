@@ -66,6 +66,13 @@ impl Sandbox {
         fs::read_to_string(self.repo.join(name)).unwrap_or_default()
     }
 
+    /// Waits until that is what the file says.
+    #[track_caller]
+    pub fn reads(&self, name: &str, text: &str) {
+        let is_so = soon(|| self.read(name) == text);
+        assert!(is_so, "{name}: {:?}, not {text:?}", self.read(name));
+    }
+
     /// What `loadmaster` logged of the runs that ended.
     pub fn history(&self) -> Vec<Value> {
         let log = fs::read_to_string(self.path("state/history.jsonl")).unwrap_or_default();

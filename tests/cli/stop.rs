@@ -10,12 +10,12 @@ use rusqlite::Connection;
 
 use crate::sandbox::*;
 
-/// `hold` logs each signal, and goes on.
 const CONFIG: &str = "
-    tasks.hold = { weight = 4, stop_signal = 'SIGINT', cmd = ['sh', '-c', '''
-        for signal in HUP INT TERM; do trap \"echo $signal >> signals\" $signal; done; . hold
-    '''] }
     tasks.next = { weight = 4, cmd = ['touch', 'ran'] }
+    [tasks.hold]
+    weight = 4
+    stop_signal = 'SIGINT'
+    cmd = ['hold', 'hold', 'HUP', 'INT', 'TERM']
 ";
 
 #[test]
@@ -24,9 +24,9 @@ fn a_sigterm_goes_to_the_task_once_as_its_stop_signal() {
     let mut hold = sandbox.hold("hold");
     // Any other goes as it came, and is no stop.
     hold.signal(libc::SIGHUP);
-    until(|| sandbox.read("signals") == "HUP\n");
+    sandbox.reads("signals", "HUP\n");
     hold.signal(libc::SIGTERM);
-    until(|| sandbox.read("signals") == "HUP\nINT\n");
+    sandbox.reads("signals", "HUP\nINT\n");
     hold.signal(libc::SIGTERM);
     thread::sleep(Duration::from_millis(300));
     sandbox.release("hold");
@@ -42,7 +42,7 @@ fn ctrl_c_goes_to_the_task_each_time_and_is_its_stop() {
     let mut hold = sandbox.hold("hold");
     for signals in ["INT\n", "INT\nINT\n"] {
         hold.signal(libc::SIGINT);
-        until(|| sandbox.read("signals") == signals);
+        sandbox.reads("signals", signals);
     }
     hold.signal(libc::SIGTERM);
     thread::sleep(Duration::from_millis(300));
@@ -80,7 +80,7 @@ fn a_signal_that_was_ignored_stays_so_unless_it_is_the_stop_signal() {
     let group = sandbox.job("hold")["pgid"].as_u64().unwrap();
     assert!(signal(group, libc::SIGHUP, true));
     hold.signal(libc::SIGTERM);
-    until(|| sandbox.read("signals") == "INT\n");
+    sandbox.reads("signals", "INT\n");
     sandbox.release("hold");
     hold.exits(0);
 }
@@ -109,11 +109,7 @@ fn a_signal_as_the_command_exits_goes_to_what_it_left() {
         4,
         "
         tasks.hold = { weight = 1, cmd = ['sh', '-c', '''
-            sh -c '
-                for signal in HUP TERM; do trap \"echo $signal >> signals\" $signal; done
-                . hold
-            ' - rest &
-            trap : TERM; . hold
+            hold rest HUP TERM & trap : TERM; . hold
         '''] }
         ",
     );
@@ -128,12 +124,12 @@ fn a_signal_as_the_command_exits_goes_to_what_it_left() {
     hold.signal(libc::SIGTERM);
     hold.signal(libc::SIGCONT);
     // At once: whoever asks for a stop may kill `loadmaster` soon after.
-    until(|| sandbox.read("signals") == "TERM\n");
+    sandbox.reads("signals", "TERM\n");
     until(|| hold.stderr().contains("its slot stays taken"));
     hold.signal(libc::SIGHUP);
     queue.execute_batch("COMMIT").unwrap();
     hold.exits(0);
-    until(|| sandbox.read("signals") == "TERM\nHUP\n");
+    sandbox.reads("signals", "TERM\nHUP\n");
     sandbox.release("rest");
 }
 

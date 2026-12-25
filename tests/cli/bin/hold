@@ -1,10 +1,17 @@
 #!/bin/sh
-# A task that runs until `Sandbox::release`, for 30 s at most. Sourced (`. hold`),
-# it keeps the traps of the shell.
+# hold [NAME [SIGNAL...]]: a task that runs until `Sandbox::release`, for 30 s at most,
+# and logs these signals. Sourced (`. hold`), it keeps the traps of the shell.
 name=${1:-hold}
+[ $# = 0 ] || shift
+# They do not log by themselves: if another signal comes just before a trap ends, the
+# `sh` of macOS runs it again.
+for signal in "$@"; do trap "came=\"\$came $signal\"" "$signal"; done
 echo $$ > "$SANDBOX/$name.started"
 i=0
 while [ ! -e "$SANDBOX/$name.release" ] && [ $i -lt 600 ]; do
     sleep 0.05
+    # One command: no trap runs in the middle of it.
+    now=$came came=
+    for signal in $now; do echo "$signal" >> signals; done
     i=$((i + 1))
 done

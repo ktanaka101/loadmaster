@@ -130,8 +130,7 @@ fn what_has_had_its_stop_signal_gets_no_second_one() {
             &format!(
                 "
                 tasks.hold = {{ weight = 1, cmd = ['sh', '-c', '''
-                    sh -c 'trap \"echo TERM >> signals\" TERM; . hold' - rest &
-                    trap \"{on_stop}\" TERM; . hold
+                    hold rest TERM & trap \"{on_stop}\" TERM; . hold
                 '''] }}
                 "
             ),
@@ -148,7 +147,7 @@ fn what_has_had_its_stop_signal_gets_no_second_one() {
                 cancels.push(sandbox.start("cancel 1"));
             }
         }
-        until(|| sandbox.read("signals") == "TERM\n");
+        sandbox.reads("signals", "TERM\n");
         if on_stop == "exit 3" {
             let said = hold.exits(3).stderr;
             assert!(!said.contains("outside its process group"), "{said}");
