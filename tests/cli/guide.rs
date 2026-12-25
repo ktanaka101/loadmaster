@@ -10,13 +10,13 @@ fn an_agent_can_choose_a_task_from_it() {
     let sandbox = Sandbox::new(
         4,
         "
-        resources.db = {}
+        resources = { db = {}, port = {} }
         tasks.lint = { weight = 1, description = 'Lint the repository', cmd = ['true'] }
 
         [tasks.test]
         weight = 8
         min_weight = 2
-        uses.db = 1
+        uses = { db = 1, port = 1 }
         ok_exit_codes = [0, 2]
         cmd = ['true']
         ",
@@ -31,7 +31,7 @@ fn an_agent_can_choose_a_task_from_it() {
     assert!(lint.ends_with("): Lint the repository"), "{lint}");
     assert_eq!(
         line("- test "),
-        "- test (weight 4; may start with 2; uses `db`; passes on exit 0 or 2)"
+        "- test (weight 4; may start with 2; uses `db`, `port`; passes on exit 0 or 2)"
     );
 }
 

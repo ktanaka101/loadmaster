@@ -37,7 +37,10 @@ fn tasks(repo: &RepoConfig, machine: &MachineConfig) -> String {
         if job.min_weight < job.weight {
             facts.push(format!("may start with {}", job.min_weight));
         }
-        facts.extend(task.uses.keys().map(|name| format!("uses `{name}`")));
+        if !task.uses.is_empty() {
+            let names: Vec<String> = task.uses.keys().map(|name| format!("`{name}`")).collect();
+            facts.push(format!("uses {}", names.join(", ")));
+        }
         if task.ok_exit_codes != [0] {
             let codes: Vec<String> = task.ok_exit_codes.iter().map(u8::to_string).collect();
             facts.push(format!("passes on exit {}", codes.join(" or ")));
