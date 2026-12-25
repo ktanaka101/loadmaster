@@ -4,7 +4,7 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -90,6 +90,9 @@ impl Sandbox {
             .env_remove("LOADMASTER_MAX_WAIT")
             .env_remove("LOADMASTER_QUIET")
             .stdin(Stdio::null());
+        // The tests themselves may run under `nohup`, or in the background of a script.
+        // SAFETY: signal is async-signal-safe.
+        unsafe { command.pre_exec(|| on_signals([libc::SIGHUP, libc::SIGINT], libc::SIG_DFL)) };
         command
     }
 
@@ -275,9 +278,11 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// For [`std::os::unix::process::CommandExt::pre_exec`].
-pub fn ignore(signal: i32) -> io::Result<()> {
-    // SAFETY: this only changes what the signal does.
-    unsafe { libc::signal(signal, libc::SIG_IGN) };
+/// For [`CommandExt::pre_exec`].
+pub fn on_signals(signals: [i32; 2], action: libc::sighandler_t) -> io::Result<()> {
+    for signal in signals {
+        // SAFETY: this only changes what the signal does.
+        unsafe { libc::signal(signal, action) };
+    }
     Ok(())
 }

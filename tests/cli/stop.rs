@@ -74,7 +74,7 @@ fn a_signal_that_was_ignored_stays_so_unless_it_is_the_stop_signal() {
     let mut hold = sandbox.loadmaster("run hold");
     // As under `nohup`, and in a job that a script runs in the background.
     // SAFETY: signal is async-signal-safe.
-    unsafe { hold.pre_exec(|| ignore(libc::SIGHUP).and_then(|()| ignore(libc::SIGINT))) };
+    unsafe { hold.pre_exec(|| on_signals([libc::SIGHUP, libc::SIGINT], libc::SIG_IGN)) };
     let mut hold = sandbox.held(hold, "hold");
     hold.signal(libc::SIGHUP);
     let group = sandbox.job("hold")["pgid"].as_u64().unwrap();
